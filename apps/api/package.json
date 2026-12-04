@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
     "start": "node dist/server.js",
     "dev:1": "cross-env PORT=8001 INSTANCE_ID=api-1 tsx watch src/server.ts",
     "dev:2": "cross-env PORT=8002 INSTANCE_ID=api-2 tsx watch src/server.ts",
