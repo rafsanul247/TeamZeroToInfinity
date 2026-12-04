@@ -1,0 +1,17 @@
+{
+  "name": "cha-bagan-ops",
+  "private": true,
+  "workspaces": [
+    "apps/api",
+    "apps/web"
+  ],
+  "scripts": {
+    "dev:api1": "npm --workspace=apps/api run dev:1",
+    "dev:api2": "npm --workspace=apps/api run dev:2",
+    "dev:worker": "npm --workspace=apps/api run dev:worker",
+    "dev:web": "npm --workspace=apps/web run dev",
+    "seed": "npm --workspace=apps/api run seed",
+    "test": "npm --workspace=apps/api test",
+    "build": "npm --workspace=apps/api run build && npm --workspace=apps/web run build"
+  }
+}

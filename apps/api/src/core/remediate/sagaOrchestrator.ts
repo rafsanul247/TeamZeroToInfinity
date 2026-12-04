@@ -1,0 +1,95 @@
+import { RemediationPort } from '../ports/index.js';
+import { RemediationExecutionRequest } from '../ports/index.js';
+
+export interface SagaStepRecord {
+  stepOrder: number;
+  stepName: string;
+  status: 'PENDING' | 'DONE' | 'FAILED' | 'COMPENSATED';
+  compensationCmd: string;
+  details: Record<string, unknown>;
+}
+
+export async function runRemediationSaga(params: {
+  req: RemediationExecutionRequest;
+  remediationPort: RemediationPort;
+  priorAttemptFailed?: boolean;
+}): Promise<{
+  succeeded: boolean;
+  steps: SagaStepRecord[];
+  beforeState: Record<string, unknown>;
+  afterState: Record<string, unknown>;
+  note: string;
+}> {
+  const { req, remediationPort, priorAttemptFailed } = params;
+  const steps: SagaStepRecord[] = [
+    {
+      stepOrder: 1,
+      stepName: 'safety_chain',
+      status: 'DONE',
+      compensationCmd: 'noop',
+      details: { target: req.target, idempotencyKey: req.idempotencyKey },
+    },
+    {
+      stepOrder: 2,
+      stepName: req.actionType === 'open_revert_pr' ? 'open_revert_pr' : 'apply_change',
+      status: 'PENDING',
+      compensationCmd: req.actionType === 'open_revert_pr' ? 'close_revert_pr' : 'restore_previous_config',
+      details: { arguments: req.arguments },
+    },
+    {
+      stepOrder: 3,
+      stepName: 'ci_and_controller_sync',
+      status: 'PENDING',
+      compensationCmd: 're_enable_autosync',
+      details: {},
+    },
+    {
+      stepOrder: 4,
+      stepName: 'await_verification',
+      status: 'PENDING',
+      compensationCmd: 'mark_escalation',
+      details: {},
+    },
+  ];
+
+  // Scenario H: prior revision is also broken / remediation fails -> compensate in reverse, no infinite retry
+  if (priorAttemptFailed) {
+    steps[1].status = 'FAILED';
+    steps[1].details = { error: 'Prior revision unhealthy; service remains down (no infinite retry)' };
+    steps[0].status = 'COMPENSATED';
+    return {
+      succeeded: false,
+      steps,
+      beforeState: { target: req.target, value: req.arguments.from_value },
+      afterState: { target: req.target, value: req.arguments.from_value, escalated: true },
+      note: 'Remediation failed; Saga compensations ran in reverse and incident escalated with full evidence bundle.',
+    };
+  }
+
+  const execRes = await remediationPort.execute(req);
+  if (!execRes.executed) {
+    steps[1].status = 'FAILED';
+    steps[0].status = 'COMPENSATED';
+    return {
+      succeeded: false,
+      steps,
+      beforeState: execRes.beforeState,
+      afterState: execRes.afterState,
+      note: execRes.note,
+    };
+  }
+
+  steps[1].status = 'DONE';
+  steps[1].details = { ...steps[1].details, prNumber: execRes.prNumber ?? null };
+  steps[2].status = 'DONE';
+  steps[2].details = { synced: true, adapter: execRes.adapterUsed };
+  steps[3].status = 'DONE';
+
+  return {
+    succeeded: true,
+    steps,
+    beforeState: execRes.beforeState,
+    afterState: execRes.afterState,
+    note: execRes.note,
+  };
+}

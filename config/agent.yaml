@@ -1,0 +1,38 @@
+# CHA-BAGAN OPS AI Agent Guardrail Config (R15, R16)
+reasoning:
+  adapter: rules # rules | llm | fault
+  llm:
+    provider: gemini # gemini | openai | ollama
+    model: gemini-2.5-flash
+    endpoint: http://localhost:11434
+    timeout_seconds: 25
+
+autonomy:
+  default: L1
+  per_action:
+    retry_with_backoff: L3
+    refresh: L3
+    circuit_break: L3
+    fall_back: L2
+    open_revert_pr: L1
+    roll_back: L2
+    quarantine: L2
+    escalate: L1
+  kill_switch: false
+
+tools:
+  read: [query_metrics, query_logs, get_trace, list_changes, get_revision]
+  propose: [propose_attribution, propose_plan, ask_operator]
+  write: [open_revert_pr, apply_simulated_action]
+
+budgets:
+  max_agent_steps: 12
+  max_tool_calls: 30
+  max_tokens: 60000
+  max_wall_clock_seconds: 300
+  max_identical_plans: 2
+  max_actions_per_hour: 3
+
+approvals:
+  timeout_minutes: 10
+  on_timeout: escalate

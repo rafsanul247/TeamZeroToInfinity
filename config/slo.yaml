@@ -1,0 +1,43 @@
+# CHA-BAGAN OPS AI Configuration (R1, R8)
+services:
+  payments-api:
+    edge_path: true
+    measured_at: gateway-edge
+    objective: 0.999
+    latency_threshold_ms: 300
+    window_days: 30
+    budgeting_method: occurrences
+    min_traffic_rps: 1.0
+
+exclusions:
+  - id: canary-route
+    enabled: true
+    field: is_canary
+    op: eq
+    value: true
+  - id: mesh-local-rate-limit
+    enabled: true
+    field: mesh_rejected
+    op: eq
+    value: true
+  - id: retried-attempt
+    enabled: true
+    field: attempt_number
+    op: gt
+    value: 1
+
+burn_rate_ladder:
+  - { tier: 1, long: 1h, short: 5m, factor: 14.4, action: page }
+  - { tier: 2, long: 6h, short: 30m, factor: 6, action: page }
+  - { tier: 3, long: 1d, short: 2h, factor: 3, action: page }
+  - { tier: 4, long: 3d, short: 6h, factor: 1, action: page }
+
+safety:
+  human_change_hold_minutes: 30
+  emergency_pattern: "^EMERGENCY-"
+  self_heal_controllers:
+    - { name: argocd, path: infra/mesh, self_heal: true }
+
+timezone:
+  store: UTC
+  display: "+06:00"
