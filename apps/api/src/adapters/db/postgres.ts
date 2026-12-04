@@ -71,8 +71,8 @@ export class PostgresAuditStore implements AuditStorePort {
     for (const s of steps) {
       await q.query(
         `INSERT INTO agent_trajectories
-         (incident_id, step_number, role_prompt, input_digest, reasoning_summary, tool_name, tool_arguments, tool_result, guardrail_layer, guardrail_status, guardrail_reason, duration_ms, tokens_used)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
+         (incident_id, step_number, role_prompt, input_digest, reasoning_summary, tool_name, tool_arguments, tool_result, guardrail_layer, guardrail_status, guardrail_reason, duration_ms, tokens_used, model_name)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
         [
           incidentId,
           s.stepNumber,
@@ -87,6 +87,7 @@ export class PostgresAuditStore implements AuditStorePort {
           s.guardrailReason ?? null,
           s.durationMs,
           s.tokensUsed,
+          s.modelName ?? null,
         ]
       );
     }
@@ -132,7 +133,12 @@ export class PostgresIncidentCommand implements IncidentCommandPort {
 
     // Fallback: seed from config/slo.yaml
     const sloYamlPath = path.join(ROOT_DIR, 'config', 'slo.yaml');
-    const raw = yaml.load(fs.readFileSync(sloYamlPath, 'utf-8')) as Record<string, any>;
+    const raw = yaml.load(fs.readFileSync(sloYamlPath, 'utf-8')) as {
+      services?: Record<string, Partial<{ objective: number; latency_threshold_ms: number; window_days: number; budgeting_method: 'occurrences' | 'timeslices'; min_traffic_rps: number }>>;
+      exclusions?: SloConfig['exclusionsConfig'];
+      burn_rate_ladder?: SloConfig['burnRateLadder'];
+      safety?: SloConfig['safetyConfig'];
+    };
     const svcCfg = raw.services?.[serviceId] ?? raw.services?.['payments-api'] ?? {};
     const cfg: SloConfig = {
       serviceId,

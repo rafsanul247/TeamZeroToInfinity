@@ -75,7 +75,7 @@ export interface SloConfig {
   serviceId: string;
   sliType: 'availability' | 'latency';
   objective: number;
-  latencyThresholdMs?: number | null;
+  latencyThresholdMs?: number | null | undefined;
   windowDays: number;
   budgetingMethod: BudgetingMethod;
   minTrafficRps: number;
@@ -100,7 +100,7 @@ export interface RequestObservation {
 }
 
 export interface CounterSeries {
-  id?: string;
+  id?: string | undefined;
   metricName: string;
   metricType: 'counter' | 'gauge';
   labels: Record<string, string>;
@@ -216,6 +216,8 @@ export interface SloEvaluationResult {
   shedRate: number;
   canaryErrorCount: number;
   canaryErrorRate: number;
+  canaryTotal?: number | undefined;
+  timelineBuckets?: TimelineBucket[] | undefined;
   singleWindowBurnRate: number;
   longWindowBurnRate: number;
   burnRate: number;
@@ -259,7 +261,7 @@ export interface AttributionCandidate {
   fieldPath: string;
   previousValue: string;
   currentValue: string;
-  changeEventId?: number;
+  changeEventId?: number | null | undefined;
   externalChangeId: string;
   commitSha?: string | null;
   score: number;
@@ -275,7 +277,7 @@ export interface AttributionProposal {
   fieldPath: string | null;
   previousValue: string | null;
   currentValue: string | null;
-  changeEventId?: number | null;
+  changeEventId?: number | null | undefined;
   commitSha: string | null;
   failureMechanism: string;
   narrative: string;
@@ -315,7 +317,7 @@ export interface RemediationProposal {
   safetyChecks: SafetyCheckOutcome[];
   requiresApproval: boolean;
   blockedByController: boolean;
-  conflictType?: 'APPROVAL_MISSING' | 'RECENT_HUMAN_OR_EMERGENCY_CHANGE' | 'SELF_HEAL_CONFLICT' | 'REVERT_CONFLICT' | null;
+  conflictType?: 'APPROVAL_MISSING' | 'RECENT_HUMAN_OR_EMERGENCY_CHANGE' | 'SELF_HEAL_CONFLICT' | 'REVERT_CONFLICT' | null | undefined;
   predictedFluxSilentRegression: boolean;
   suggestedFieldLevelPatch: boolean;
 }
@@ -337,12 +339,21 @@ export interface AgentTrajectoryStep {
   rolePrompt: 'triage' | 'attribution' | 'planner' | 'verifier_critic';
   inputDigest: string;
   reasoningSummary: string;
-  toolName?: string | null;
-  toolArguments?: Record<string, unknown> | null;
-  toolResult?: Record<string, unknown> | null;
-  guardrailLayer?: 'input' | 'tool' | 'output' | 'policy' | 'budget' | null;
+  toolName?: string | null | undefined;
+  toolArguments?: Record<string, unknown> | null | undefined;
+  toolResult?: Record<string, unknown> | null | undefined;
+  guardrailLayer?: 'input' | 'tool' | 'output' | 'policy' | 'budget' | null | undefined;
   guardrailStatus: 'PASS' | 'REJECTED' | 'FLAGGED';
-  guardrailReason?: string | null;
+  guardrailReason?: string | null | undefined;
   durationMs: number;
   tokensUsed: number;
+  modelName?: string | null | undefined;
+}
+
+export interface TimelineBucket {
+  ts: string;
+  rawErrorRate: number;
+  userVisibleErrorRate: number;
+  rawCount: number;
+  userVisibleCount: number;
 }

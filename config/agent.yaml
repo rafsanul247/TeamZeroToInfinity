@@ -1,11 +1,20 @@
-# CHA-BAGAN OPS AI Agent Guardrail Config (R15, R16)
+# CHA-BAGAN OPS AI Agent Guardrail & Model Config (R15, R16, Gemini 3.8 Flash)
 reasoning:
-  adapter: rules # rules | llm | fault
+  adapter: llm # rules | llm | fault
   llm:
     provider: gemini # gemini | openai | ollama
-    model: gemini-2.5-flash
+    model: gemini-3.8-flash
     endpoint: http://localhost:11434
-    timeout_seconds: 25
+    timeout_seconds: 35
+    thinking_levels:
+      log_classification: low
+      explain: low
+      attribution: medium
+      commit_intent: medium
+    timeouts_seconds:
+      low: 20
+      medium: 35
+      high: 45
 
 autonomy:
   default: L1

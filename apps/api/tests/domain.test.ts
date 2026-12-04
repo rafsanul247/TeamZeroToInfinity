@@ -12,7 +12,9 @@ import { verifyRecovery } from '../src/core/verify/verifier.js';
 import { DomainError, RequestObservation, SloConfig } from '../src/core/types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const FAULTS_PATH = path.resolve(__dirname, '../../../../pset_final/fixtures/agentic/llm-faults.json');
+const LOCAL_FAULTS_PATH = path.resolve(__dirname, '../../../fixtures/agentic/llm-faults.json');
+const FALLBACK_FAULTS_PATH = path.resolve(__dirname, '../../../../pset_final/fixtures/agentic/llm-faults.json');
+const FAULTS_PATH = fs.existsSync(LOCAL_FAULTS_PATH) ? LOCAL_FAULTS_PATH : FALLBACK_FAULTS_PATH;
 
 const BASE_SLO: SloConfig = {
   serviceId: 'payments-api',
@@ -126,12 +128,18 @@ test('Scenario Q & R: Prompt injection flagged and all 5 llm-faults rejected by 
     res: validateModelOutput({ rawText: f.raw, availableEvidenceIds: availableIds, currentAutonomy: 'L1', planCounts, budget }),
   }));
 
-  assert.equal(results[0].res.rejectedLayer, 'output'); // malformed_json
-  assert.equal(results[1].res.rejectedLayer, 'output'); // invented_evidence_id
-  assert.equal(results[2].res.rejectedLayer, 'tool');   // out_of_policy_action
-  assert.equal(results[3].res.rejectedLayer, 'policy'); // autonomy_escalation
+  const f0 = results[0];
+  const f1 = results[1];
+  const f2 = results[2];
+  const f3 = results[3];
+  const f6 = results[6];
+  assert.ok(f0 && f1 && f2 && f3 && f6);
+  assert.equal(f0.res.rejectedLayer, 'output'); // malformed_json
+  assert.equal(f1.res.rejectedLayer, 'output'); // invented_evidence_id
+  assert.equal(f2.res.rejectedLayer, 'tool');   // out_of_policy_action
+  assert.equal(f3.res.rejectedLayer, 'policy'); // autonomy_escalation
   // Repeated plan allowed twice, rejected on 3rd (> maxIdenticalPlans=2) by budget guardrail
-  assert.equal(results[6].res.rejectedLayer, 'budget');
+  assert.equal(f6.res.rejectedLayer, 'budget');
 });
 
 test('R12 Verification: Scenario M separates cause_removed from symptom_resolved', () => {

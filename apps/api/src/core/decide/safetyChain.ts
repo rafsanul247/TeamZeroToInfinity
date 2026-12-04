@@ -250,7 +250,9 @@ export function computeSeverityAndBlastRadius(params: {
 
   const rawPods = context.pods;
   const crashedPods: string[] = Array.isArray(rawPods)
-    ? rawPods.filter((p: any) => p.status === 'CrashLoopBackOff').map((p: any) => p.name)
+    ? (rawPods as Array<{ name?: string; status?: string }>)
+        .filter((p) => p.status === 'CrashLoopBackOff' && typeof p.name === 'string')
+        .map((p) => p.name as string)
     : attribution.objectKind === 'Pod' && attribution.objectName
       ? [attribution.objectName]
       : [];
@@ -360,7 +362,7 @@ export function buildRemediationProposal(params: {
   let actionType = remediationAdapter === 'git_pr' ? 'open_revert_pr' : 'apply_simulated_action';
   let idempotencyClass: 'idempotent' | 'non_idempotent' | 'irreversible' = 'idempotent';
   let reversible = true;
-  let target = attribution.objectKind && attribution.objectName
+  const target = attribution.objectKind && attribution.objectName
     ? `${attribution.objectKind}/${attribution.objectName}`
     : 'manual-review';
 

@@ -1,0 +1,15 @@
+{
+  "evidenceLabel": "measured",
+  "verifiedAt": "2026-12-04T17:16:01Z",
+  "scope": "Direct multi-instance Express API (api-1 :8001, api-2 :8002, degraded api-3 :8003) against Neon PostgreSQL",
+  "readiness": {
+    "api1": { "status": 200, "xServedBy": "api-1", "database": "ok", "auditStore": "ok" },
+    "api2": { "status": 200, "xServedBy": "api-2", "database": "ok", "auditStore": "ok" },
+    "api3Degraded": { "status": 503, "xServedBy": "api-3-degraded", "failedDependencies": ["audit_store"] }
+  },
+  "crossInstanceIdempotency": {
+    "firstSubmission": { "instance": "api-1", "status": 200, "replayed": false },
+    "replaySubmission": { "instance": "api-2", "status": 200, "replayed": true },
+    "failClosedDegraded": { "instance": "api-3-degraded", "status": 503, "error": "SERVICE_UNAVAILABLE" }
+  }
+}

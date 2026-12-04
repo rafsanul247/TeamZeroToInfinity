@@ -53,9 +53,12 @@ export interface ReasoningOutput {
   rawJson: string;
   adapterUsed: 'rules' | 'llm' | 'fault';
   fallbackUsed: boolean;
-  error?: string;
-  proposal?: AttributionProposal;
-  faultRecords?: Array<{ id: string; fault: string; expectedGuardrail: string; raw: string }>;
+  modelName?: string | undefined;
+  tokensUsed?: number | undefined;
+  thinkingLevel?: 'low' | 'medium' | 'high' | undefined;
+  error?: string | undefined;
+  proposal?: AttributionProposal | undefined;
+  faultRecords?: Array<{ id: string; fault: string; expectedGuardrail: string; raw: string }> | undefined;
 }
 
 export interface ReasoningPort {
@@ -78,7 +81,7 @@ export interface RemediationExecutionResult {
   adapterUsed: 'simulated' | 'git_pr';
   beforeState: Record<string, unknown>;
   afterState: Record<string, unknown>;
-  prNumber?: string;
+  prNumber?: string | undefined;
   note: string;
 }
 
@@ -96,8 +99,8 @@ export interface AuditEventInput {
   eventType: string;
   actor: string;
   actorRole: string;
-  beforeValues?: Record<string, unknown> | null;
-  afterValues?: Record<string, unknown> | null;
+  beforeValues?: Record<string, unknown> | null | undefined;
+  afterValues?: Record<string, unknown> | null | undefined;
   note: string;
 }
 

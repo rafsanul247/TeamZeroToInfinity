@@ -20,7 +20,7 @@ function extractTargetServiceFromChange(ch: ChangeEvent): string | null {
   if (name) return name.replace(/-canary$/, '').replace(/-waypoint$/, '');
   const path = ch.path ?? '';
   const m = /(?:destinationrules|virtualservices)\/([a-z0-9-]+?)(?:-canary|-waypoint)?\.yaml/i.exec(path);
-  if (m) return m[1];
+  if (m && m[1]) return m[1];
   const res = String((ch.rawPayload?.resource as string) ?? (ch.rawPayload?.flag as string) ?? '');
   if (res.includes('ledger')) return 'ledger-service';
   if (res.includes('payments')) return 'payments-api';
@@ -101,7 +101,9 @@ export function attributeRootCause(params: {
 
   const crashedPodName =
     (Array.isArray(rawPods)
-      ? rawPods.find((p: any) => p.status === 'CrashLoopBackOff' || p.ready === false)?.name
+      ? (rawPods as Array<{ name?: string; status?: string; ready?: boolean }>).find(
+          (p) => p.status === 'CrashLoopBackOff' || p.ready === false
+        )?.name
       : undefined) ??
     podNamesFromMetrics[0] ??
     podNamesFromLogs[0] ??
@@ -137,7 +139,7 @@ export function attributeRootCause(params: {
       declinedInsufficient: false,
       missingEvidence: [],
       objectKind: canaryRev?.objectKind ?? 'DestinationRule',
-      objectName: canaryRev?.objectName ?? activeCanary[0],
+      objectName: canaryRev?.objectName ?? activeCanary[0] ?? null,
       fieldPath: canaryRev?.fieldPath ?? 'subsets[canary].labels.version',
       previousValue: canaryRev?.previousValue ?? 'v41',
       currentValue: canaryRev?.currentValue ?? 'v42',
@@ -382,9 +384,10 @@ export function attributeRootCause(params: {
   const ruledOut: string[] = [
     'fx-rates-cache (DestinationRule/fx-rates-cache): off edge request path, called only by internal batch',
   ];
-  if (candidates.length > 1) {
+  const second = candidates[1];
+  if (second) {
     ruledOut.push(
-      `Lower-ranked candidate ${candidates[1].objectKind}/${candidates[1].objectName} (${candidates[1].commitSha ?? candidates[1].externalChangeId}): ${candidates[1].mechanismMatch}`
+      `Lower-ranked candidate ${second.objectKind}/${second.objectName} (${second.commitSha ?? second.externalChangeId}): ${second.mechanismMatch}`
     );
   }
   const hasHealthyPods = logs.some((l) => l.serviceName === 'payments-api');

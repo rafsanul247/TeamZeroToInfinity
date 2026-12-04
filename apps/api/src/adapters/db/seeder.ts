@@ -19,13 +19,80 @@ import {
 } from '../reasoning/adapters.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-export const FIXTURES_DIR = path.resolve(__dirname, '../../../../../../pset_final/fixtures');
+const LOCAL_FIXTURES_DIR = path.resolve(__dirname, '../../../../../fixtures');
+const FALLBACK_FIXTURES_DIR = path.resolve(__dirname, '../../../../../../pset_final/fixtures');
+export const FIXTURES_DIR = fs.existsSync(LOCAL_FIXTURES_DIR) ? LOCAL_FIXTURES_DIR : FALLBACK_FIXTURES_DIR;
 
-function parseOtlpAttributes(attrs: Array<{ key: string; value: Record<string, unknown> }> = []): Record<string, unknown> {
+interface RawFixture {
+  reading?: string;
+  title: string;
+  window: { start: string; end: string; step_seconds?: number; requests_per_second?: number };
+  context?: Record<string, unknown>;
+  request_observations?: { columns: string[]; rows: Array<Array<string | number | boolean>> };
+  metric_series?: Array<{ id: string; name: string; labels?: Record<string, string>; window_start: string; window_end: string; value: number }>;
+  log_lines?: Array<{ id: string; timestamp: string; service: string; level: string; message: string; trace_id?: string; request_id?: string; response_flags?: string; upstream_cluster?: string; reporter?: string }>;
+  trace_spans?: Array<{ id: string; trace_id: string; span_id: string; parent_span_id?: string; service: string; span_kind: string; status_code: string; attributes?: Record<string, unknown> }>;
+  config_revisions?: Array<{ id: string; committed_at: string; merged_at?: string; synced_at?: string; repository?: string; path?: string; object_kind?: string; object_name?: string; field?: string; previous_value?: string; current_value?: string; commit_sha?: string; author?: string; is_emergency?: boolean; message?: string }>;
+  counters?: Array<{ name: string; type?: string; labels?: Record<string, string>; points?: Array<number | null>; values?: Array<number | null> }>;
+  otlp?: {
+    logs?: {
+      resourceLogs?: Array<{
+        resource?: { attributes?: RawFixtureOtlpAttr[] };
+        scopeLogs?: Array<{ logRecords?: Array<{ attributes?: RawFixtureOtlpAttr[]; body?: { stringValue?: string }; timeUnixNano?: string; severityText?: string; traceId?: string }> }>;
+      }>;
+    };
+    traces?: {
+      resourceSpans?: Array<{
+        resource?: { attributes?: RawFixtureOtlpAttr[] };
+        scopeSpans?: Array<{ spans?: Array<{ attributes?: RawFixtureOtlpAttr[]; kind?: number; status?: { code?: number }; traceId: string; spanId: string; parentSpanId?: string }> }>;
+      }>;
+    };
+  };
+  change_events?: Array<{
+    source: string;
+    author?: string;
+    user?: string;
+    actor?: string;
+    path?: string;
+    resource?: string;
+    flag?: string;
+    at: string;
+    repo?: string;
+    field?: string;
+    previous?: string;
+    current?: string;
+    value?: string;
+    sha?: string;
+    revision?: string;
+    merged_by?: string;
+    signed?: boolean;
+    squash?: boolean;
+    is_emergency?: boolean;
+    change_record?: string;
+    message?: string;
+    note?: string;
+  }>;
+}
+
+interface AgentControlSettings {
+  kill_switch?: boolean;
+  default_autonomy?: AutonomyLevel;
+  max_agent_steps?: number;
+  max_tool_calls?: number;
+  max_identical_plans?: number;
+  max_actions_per_hour?: number;
+}
+
+interface RawFixtureOtlpAttr {
+  key: string;
+  value?: Record<string, unknown>;
+}
+
+function parseOtlpAttributes(attrs: RawFixtureOtlpAttr[] = []): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const a of attrs) {
     const v = a.value ?? {};
-    out[a.key] = v.stringValue ?? v.intValue ?? v.doubleValue ?? v.boolValue ?? null;
+    out[a.key] = v['stringValue'] ?? v['intValue'] ?? v['doubleValue'] ?? v['boolValue'] ?? null;
   }
   // Anti-Corruption Layer (Sec 19): normalise old http.status_code -> http.response.status_code
   if (out['http.status_code'] !== undefined && out['http.response.status_code'] === undefined) {
@@ -82,7 +149,7 @@ export async function ingestScenarioRun(
   if (!fs.existsSync(filePath)) {
     throw new Error(`Fixture not found for scenario "${code}" at ${filePath}`);
   }
-  const data = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as any;
+  const data = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as RawFixture;
   const storeRequests = options?.storeRequests ?? true;
 
   // Idempotent cleanup if re-seeding same code (delete incidents first to clear attributions FK)
@@ -108,8 +175,8 @@ export async function ingestScenarioRun(
   if (kind === 'part1') {
     // Batch insert request_observations (30k rows in chunks of 3000)
     if (storeRequests && data.request_observations?.rows) {
-      const cols: string[] = data.request_observations.columns;
-      const rows: any[][] = data.request_observations.rows;
+      const cols = data.request_observations.columns;
+      const rows = data.request_observations.rows;
       const startMs = new Date(data.window.start).getTime();
       const idxTs = cols.indexOf('timestamp');
       const idxRoute = cols.indexOf('route');
@@ -135,16 +202,17 @@ export async function ingestScenarioRun(
 
         for (let j = 0; j < slice.length; j++) {
           const r = slice[j];
+          if (!r) continue;
           const n = i + j + 1;
           extIds.push(`REQ-${String(n).padStart(5, '0')}`);
           obsAts.push(new Date(startMs + Number(r[idxTs]) * 1000).toISOString());
-          routes.push(r[idxRoute]);
-          svcIds.push(r[idxSvc]);
-          outcomes.push(r[idxOutcome]);
-          attempts.push(Number(r[idxAttempt]));
+          routes.push(String(r[idxRoute] ?? ''));
+          svcIds.push(String(r[idxSvc] ?? ''));
+          outcomes.push(String(r[idxOutcome] ?? 'success'));
+          attempts.push(Number(r[idxAttempt] ?? 1));
           canaries.push(Boolean(r[idxCanary]));
           meshes.push(Boolean(r[idxMesh]));
-          lats.push(Number(r[idxLat]));
+          lats.push(Number(r[idxLat] ?? 0));
         }
         await pool.query(
           `INSERT INTO request_observations (run_id, external_id, observed_at, route, service_id, outcome, attempt_number, is_canary, mesh_rejected, latency_ms)
@@ -243,7 +311,7 @@ export async function ingestScenarioRun(
         [runId, cs.name, cs.type ?? 'counter', JSON.stringify(cs.labels ?? {})]
       );
       const seriesId = sRes.rows[0].id as string;
-      const pts: any[] = cs.points ?? cs.values ?? [];
+      const pts = cs.points ?? cs.values ?? [];
       for (let idx = 0; idx < pts.length; idx++) {
         allSeriesIds.push(seriesId);
         allBuckets.push(idx);
@@ -340,14 +408,14 @@ export async function ingestScenarioRun(
       let objName: string | null = null;
       if (ce.path?.includes('destinationrules/')) {
         objKind = 'DestinationRule';
-        objName = ce.path.split('/').pop().replace('.yaml', '');
+        objName = ce.path.split('/').pop()?.replace('.yaml', '') ?? null;
       } else if (ce.path?.includes('virtualservices/')) {
         objKind = 'VirtualService';
-        objName = ce.path.split('/').pop().replace('.yaml', '');
+        objName = ce.path.split('/').pop()?.replace('.yaml', '') ?? null;
       } else if (ce.resource) {
         const [k, n] = String(ce.resource).split('/');
-        objKind = k;
-        objName = n;
+        objKind = k ?? null;
+        objName = n ?? null;
       } else if (ce.flag) {
         objKind = 'FeatureFlag';
         objName = ce.flag;
@@ -403,7 +471,7 @@ export async function createIncidentFromRun(
     reasoning: 'rules',
     remediation: 'simulated',
   };
-  const agentCtrl = (settings.get('agent_control') as any) ?? {
+  const agentCtrl = (settings.get('agent_control') as AgentControlSettings | undefined) ?? {
     kill_switch: false,
     default_autonomy: 'L1',
     max_agent_steps: 12,
@@ -482,6 +550,13 @@ export async function createIncidentFromRun(
       result.slo.activeTier,
       JSON.stringify({
         exclusionsApplied: result.slo.exclusionsApplied,
+        rawErrorRate: result.slo.rawErrorRate,
+        totalRawRequests: result.slo.totalRawRequests,
+        userVisibleTotal: result.slo.userVisibleTotal,
+        userVisibleErrors: result.slo.userVisibleErrors,
+        canaryTotal: result.slo.canaryTotal ?? 0,
+        loadAmplificationRatio: result.slo.loadAmplificationRatio,
+        timelineBuckets: result.slo.timelineBuckets ?? [],
         shedCount: result.slo.shedCount,
         shedRate: result.slo.shedRate,
         canaryErrorCount: result.slo.canaryErrorCount,

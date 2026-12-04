@@ -1,50 +1,98 @@
 # CHA-BAGAN OPS AI — Kolapata Pay Incident Commander (R1–R17)
 
-Built with **Next.js 15 (App Router)** + **Express (TypeScript, Hexagonal Architecture)** + **PostgreSQL (Neon)** covering **Part I (R1–R6, Scenarios A–H)** and **Part II (R7–R17, Scenarios I–R + Variants)**.
+Bounded agentic SRE incident commander for Kolapata Pay built with **TypeScript (strict)**, **@cha-bagan/contracts (Zod)**, **Next.js 15 (App Router + TanStack Query + React Flow + Recharts)**, **Express 4 (Hexagonal Architecture)**, **PostgreSQL**, and **HAProxy 3.0**.
 
-## Architecture & Why This Design Is Better Than Naive Starters
-- **Hexagonal Architecture (`apps/api/src/core/`)**: Pure domain logic with zero imports of `express`, `pg`, `zod`, or LLM/telemetry SDKs, enforced by `tests/arch.test.ts`.
-- **PostgreSQL ACID + `FOR UPDATE SKIP LOCKED` Outbox + Shared `idempotency_keys`**: Multiple Express API instances (`8001`, `8002`) behind Nginx (`8080`) share state, immutable `history_events` (DB trigger-enforced append-only), and outbox jobs with a separate worker (`src/worker.ts`).
-- **Zero-Reingest Dynamic SLO Recompute**: Raw `request_observations` and 72h 1-minute `counter_points` stay immutable in Postgres; changing objective (`99.9% -> 99%`) or toggling exclusions recomputes all metrics and 4-tier burn rates instantaneously.
-- **Mechanism-First Attribution + 5-Layer Code Guardrails**: Attributes via `response_flags x reporter` and 4-source change correlation (`git`, `gitops`, `k8s_audit`, `feature_flag`), ignoring prompt injections (`Scenario Q`) and rejecting faulty LLM outputs (`Scenario R`).
+> `Collect → Observe → Correlate → Attribute → Decide → Remediate → Verify → Learn`
 
-## Setup & Startup Commands
+---
+
+## 1. Architecture & Why This Design Holds Up
+
+- **Hexagonal Core (`apps/api/src/core/`)**: Pure TypeScript domain logic with zero imports of `express`, `pg`, `cors`, `dotenv`, `js-yaml`, `zod`, `node:fs`, `node:http(s)`, LLM SDKs, or `adapters/`, enforced in CI by `apps/api/tests/arch.test.ts`.
+- **Shared Contracts (`packages/contracts/`)**: Single Zod source of truth for all HTTP DTOs, error codes, and `ModelReasoningJsonSchema`, verified at compile time against `core/types.ts` via `apps/api/src/adapters/http/contractCheck.ts`.
+- **Stateless Multi-Instance API + PostgreSQL ACID + Outbox**: `api-1` (`:8001`) and `api-2` (`:8002`) share PostgreSQL state, append-only `history_events` (trigger-enforced), `idempotency_keys` (checked before state preconditions), and `transactional_outbox` drained via `FOR UPDATE SKIP LOCKED` by `apps/api/src/worker.ts`.
+- **Zero-Reingest Dynamic SLO Recompute**: Raw `request_observations` and 72h 1-minute `counter_points` stay immutable in PostgreSQL; changing objective (`99.9% → 99.0%`), budgeting method (`occurrences` ↔ `timeslices`), or exclusions recomputes metrics and 4-tier burn rates instantaneously.
+- **Fail-Closed Readiness**: `GET /readyz` probes PostgreSQL **and** audit-store writability (`503` if degraded), and `POST /api/incidents/:id/actions` refuses execution with `503 SERVICE_UNAVAILABLE` when dependencies fail.
+
+---
+
+## 2. AI Approach, Model & Guardrails
+
+- **Model**: `gemini-3.8-flash` via the official `@google/genai` SDK (`3.7.0`), configured in `config/agent.yaml` (overridable via `GEMINI_MODEL`, `GEMINI_THINKING_LEVEL`, `LLM_TIMEOUT_SECONDS`).
+  - Thinking levels: `low` for `log_classification` and UI `"Explain this"` (`POST /api/incidents/:id/explain`), `medium` for `attribution` and `commit_intent`. Deprecated sampling parameters (`temperature`, `topP`, `topK`) are omitted per Gemini 3.8 Flash migration guidelines.
+  - Backup adapters: OpenAI (`gpt-4o-mini`) and local Ollama (`llama3.2`), plus deterministic `rules` and `fault` injection (`FaultReasoningAdapter`).
+- **Inputs & Outputs**:
+  - **Inputs**: SLO summary, up to 5 sampled logs, and up to 8 change events (explicitly marked untrusted data).
+  - **Outputs**: Strictly parsed against `ModelReasoningJsonSchema` (`{"narrative": string, "evidence": string[]}`).
+- **Where Rules (Not the Model) Decide**:
+  - Deterministic `attributeRootCause` computes `objectKind`, `objectName`, `fieldPath`, `previousValue`, `currentValue`, `commitSha`, and `evidenceLinks`. **The LLM can enrich `narrative` only and never overwrites verified facts, severity, autonomy, or approval state.**
+  - 7-guard `SAFETY_CHAIN` (`HumanRecencyGuard`, `EmergencyPatternGuard`, `SelfHealOwnershipGuard`, `SyncWindowGuard`, `IdempotencyGuard`, `BlastRadiusGuard`, `AutonomyLevelGuard`) runs deterministically in code.
+- **5-Layer Code-Enforced Guardrails** (`apps/api/src/core/agent/boundedAgent.ts`):
+  1. `input`: Flags prompt injections (`Scenario Q`) and ignores embedded instructions.
+  2. `tool`: Allowlists only the 10 permitted tools (`ALLOWLISTED_TOOLS`).
+  3. `output`: Rejects malformed JSON, invented evidence IDs not in store, and fabricated probability/confidence numbers (`Scenario R`).
+  4. `policy`: Blocks model autonomy self-escalation (`L0 < L1 < L2 < L3`).
+  5. `budget`: Halts loops (`max_identical_plans: 2`) and step exhaustion (`max_agent_steps: 12`).
+- **Observed Limitation & Handling**:
+  - *Observed*: When `LlmReasoningAdapter` runs without a configured `GEMINI_API_KEY`/`OPENAI_API_KEY`/`OLLAMA_ENDPOINT` (or during an API outage), it opens its 20s circuit breaker and emits `processingState: AI_UNAVAILABLE`, routing the incident to `NEEDS_REVIEW` while preserving all deterministic attribution facts and evidence links (verified in `apps/api/tests/reliability.test.ts` and displayed as *"AI unavailable — manual review"* in the UI).
+
+---
+
+## 3. Load Balancer (HAProxy) & Failover (R17)
+
+- **Chosen Balancer**: **HAProxy `3.0-alpine`** (`infra/haproxy/haproxy.cfg`, `docker-compose.yml`) rather than open-source Nginx.
+- **Active vs Passive Health Checks**: Open-source Nginx only supports **passive** checks (`max_fails`/`fail_timeout`) and does not actively poll `/readyz`. HAProxy runs **active** HTTP checks (`option httpchk GET /readyz`, `http-check expect status 200`, `inter 2s fall 2 rise 2`).
+- **Configured Routing Bound**: An unhealthy or stopped API instance is removed within `inter × fall = 4s` (configured interval).
+- **Evidence Labels**:
+  - **Multi-instance readiness, cross-instance idempotency, and fail-closed `503` (`measured`)**: Verified directly against `api-1` (`:8001`), `api-2` (`:8002`), and degraded `api-3` (`:8003`) on Neon PostgreSQL (`docs/evidence/multi-instance-idempotency.json`).
+  - **HAProxy container `:8080` failover (`implemented`)**: Config, Compose, and `scripts/lb-failover-check.ts` are implemented; Docker Desktop Linux engine was offline during verification, so run `npm run lb:up` and `npm run lb:failover-check` on a Docker-enabled host to generate `docs/evidence/lb-failover.json`.
+
+---
+
+## 4. Setup, Configuration & Startup Commands
 
 1. **Configure `.env`**:
-   Copy `.env.example` to `.env` and set `DATABASE_URL` (PostgreSQL). Optionally set `GEMINI_API_KEY`, `OPENAI_API_KEY`, or `OLLAMA_ENDPOINT` for live LLM reasoning (defaults cleanly to deterministic `rules` adapter).
+   Copy `.env.example` to `.env` and set `DATABASE_URL` (PostgreSQL). Optionally set `GEMINI_API_KEY` (or `OPENAI_API_KEY` / `OLLAMA_ENDPOINT`). Keep `NEXT_PUBLIC_API_URL=http://localhost:8080` when using HAProxy (or `http://localhost:8001` for direct single-instance access).
 
-2. **Install & Apply Schema**:
-   ```bash
+2. **Install, Build & Apply Schema**:
+   ```powershell
    npm install
-   psql "$DATABASE_URL" -f db/schema.sql
+   psql "$env:DATABASE_URL" -f db/schema.sql
+   npm run build
    ```
 
-3. **Seed All Scenarios (`A–R` + Variants)**:
-   ```bash
+3. **Seed All Scenarios (`A–R` + 7 Variants)**:
+   ```powershell
    npm run seed
    ```
 
-4. **Run Tests (Hexagonal Boundary + Domain + Guardrails)**:
-   ```bash
+4. **Verify Typecheck, Lint, Tests & Build**:
+   ```powershell
+   npm run typecheck
+   npm run lint
    npm test
+   npm run build
    ```
 
-5. **Start Services (Multi-Instance API + Worker + Next.js UI)**:
-   ```bash
-   npm run dev:api1     # Express Instance 1 on :8001
-   npm run dev:api2     # Express Instance 2 on :8002
+5. **Start Services (Multi-Instance API + Worker + HAProxy + Next.js UI)**:
+   ```powershell
+   npm run dev:api1     # Express Instance 1 on :8001 (X-Served-By: api-1)
+   npm run dev:api2     # Express Instance 2 on :8002 (X-Served-By: api-2)
    npm run dev:worker   # Independent Transactional Outbox Worker
+   npm run lb:up        # HAProxy Load Balancer on :8080 -> :8001, :8002
    npm run dev:web      # Next.js Operator UI on :3001
    ```
-   Optional R17 Nginx Load Balancer (`:8080` -> `8001`, `8002`):
-   ```bash
-   docker run --rm -p 8080:8080 -v "$PWD/../pset_final/stack/lb/nginx.conf:/etc/nginx/nginx.conf:ro" --add-host=host.docker.internal:host-gateway nginx:1.27.2-alpine
+   To run the automated failover check:
+   ```powershell
+   npm run lb:failover-check
    ```
 
-## Demo Roles & Data Reset
-- Switch roles directly in the top bar: `SRE On-Call`, `Platform Engineer`, `Service Owner`, `Engineering Manager`.
-- Replay/reset any scenario on demand via the UI **Replay** button (`POST /api/runs/replay`) or `npm run seed`.
+---
 
-## Known Limitations & Evidence Labelling
-- Cluster mutations (`SimulatedClusterAdapter`) and Git PR creation (`GitPullRequestAdapter`) are simulated locally without touching a live Kubernetes cluster (per Section 3 out-of-scope rules).
-- Live telemetry failover (`LiveOtelTelemetryAdapter`) probes Prometheus/Loki/Tempo (`:9090`, `:3100`, `:3200`) and fails over automatically to stored PostgreSQL telemetry when the local stack is offline.
+## 5. Demo Roles, Scenario Replay & Limitations
+
+- **Demo Roles**: Switch in the top bar: `SRE On-Call`, `Platform Engineer`, `Service Owner`, `Engineering Manager`.
+- **Replay / Reset**: Replay any scenario (`A–R` or `variants/*`) from the top bar **Scenarios** grid (`POST /api/runs/replay`) or run `npm run seed`.
+- **Non-TS Tooling Exception**: `apps/web/postcss.config.mjs` remains `.mjs` as required by Next.js / Tailwind CSS PostCSS config loading.
+- **Simulated Boundaries**: Cluster mutations (`SimulatedClusterAdapter`) and Git PR creation (`GitPullRequestAdapter`) are simulated locally without touching a live Kubernetes cluster; `LiveOtelTelemetryAdapter` probes `:9090`/`:3100`/`:3200` and fails over automatically to stored PostgreSQL telemetry when offline.
+- **Docs**: Architecture & Rules of Evidence in [docs/ARCHITECTURE.md](file:///r:/MU%20Hackathon%202026/cha-bagan-ops/docs/ARCHITECTURE.md), ADRs in [docs/adr/](file:///r:/MU%20Hackathon%202026/cha-bagan-ops/docs/adr/ADR-001-hexagonal-architecture.md).

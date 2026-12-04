@@ -53,10 +53,15 @@ export async function runRemediationSaga(params: {
   ];
 
   // Scenario H: prior revision is also broken / remediation fails -> compensate in reverse, no infinite retry
+  const step0 = steps[0]!;
+  const step1 = steps[1]!;
+  const step2 = steps[2]!;
+  const step3 = steps[3]!;
+
   if (priorAttemptFailed) {
-    steps[1].status = 'FAILED';
-    steps[1].details = { error: 'Prior revision unhealthy; service remains down (no infinite retry)' };
-    steps[0].status = 'COMPENSATED';
+    step1.status = 'FAILED';
+    step1.details = { error: 'Prior revision unhealthy; service remains down (no infinite retry)' };
+    step0.status = 'COMPENSATED';
     return {
       succeeded: false,
       steps,
@@ -68,8 +73,8 @@ export async function runRemediationSaga(params: {
 
   const execRes = await remediationPort.execute(req);
   if (!execRes.executed) {
-    steps[1].status = 'FAILED';
-    steps[0].status = 'COMPENSATED';
+    step1.status = 'FAILED';
+    step0.status = 'COMPENSATED';
     return {
       succeeded: false,
       steps,
@@ -79,11 +84,11 @@ export async function runRemediationSaga(params: {
     };
   }
 
-  steps[1].status = 'DONE';
-  steps[1].details = { ...steps[1].details, prNumber: execRes.prNumber ?? null };
-  steps[2].status = 'DONE';
-  steps[2].details = { synced: true, adapter: execRes.adapterUsed };
-  steps[3].status = 'DONE';
+  step1.status = 'DONE';
+  step1.details = { ...step1.details, prNumber: execRes.prNumber ?? null };
+  step2.status = 'DONE';
+  step2.details = { synced: true, adapter: execRes.adapterUsed };
+  step3.status = 'DONE';
 
   return {
     succeeded: true,

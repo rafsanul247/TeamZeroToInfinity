@@ -37,7 +37,9 @@ export interface PipelineRunOutput {
   aiMetadata: {
     adapterUsed: string;
     fallbackUsed: boolean;
-    error?: string;
+    modelName?: string | undefined;
+    tokensUsed?: number | undefined;
+    error?: string | undefined;
   };
 }
 
@@ -146,6 +148,8 @@ export async function runIncidentAnalysisPipeline(params: {
     currentAutonomy: killSwitch ? 'L0' : autonomyLevel,
     budget,
     faultOutputs: reasoningRes.faultRecords,
+    modelName: reasoningRes.modelName,
+    tokensUsed: reasoningRes.tokensUsed,
     summaryNarrative: attribution.narrative,
   });
 
@@ -223,6 +227,8 @@ export async function runIncidentAnalysisPipeline(params: {
     aiMetadata: {
       adapterUsed: reasoningRes.adapterUsed,
       fallbackUsed: reasoningRes.fallbackUsed,
+      modelName: reasoningRes.modelName,
+      tokensUsed: reasoningRes.tokensUsed,
       error: reasoningRes.error,
     },
   };

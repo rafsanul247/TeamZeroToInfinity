@@ -1,44 +1,197 @@
 import crypto from 'node:crypto';
-import express, { NextFunction, Request, Response, Router } from 'express';
+import compression from 'compression';
 import cors from 'cors';
-import { z } from 'zod';
+import express, { NextFunction, Request, Response, Router } from 'express';
+import {
+  ActionRequestSchema,
+  ApiErrorCode,
+  ApprovalRequestSchema,
+  AttributionRequestSchema,
+  ClosureRequestSchema,
+  CreatePlanRequestSchema,
+  ExplainRequestSchema,
+  PatchIncidentRequestSchema,
+  PutAdaptersRequestSchema,
+  ReopenRequestSchema,
+  ReplayRequestSchema,
+  UpdateSloRequestSchema,
+  VerificationRequestSchema,
+} from '@cha-bagan/contracts';
 import {
   PostgresAuditStore,
   PostgresIncidentCommand,
-  SystemClockAdapter,
   pool,
 } from '../db/postgres.js';
 import { createIncidentFromRun, ingestScenarioRun } from '../db/seeder.js';
 import { PostgresFixtureTelemetryAdapter } from '../telemetry/fixtureAdapter.js';
 import { LiveOtelTelemetryAdapter } from '../telemetry/liveOtelAdapter.js';
 import { GitPullRequestAdapter, SimulatedClusterAdapter } from '../remediation/adapters.js';
+import { LlmReasoningAdapter, loadLlmConfig } from '../reasoning/adapters.js';
 import { assertTransition } from '../../core/state/incidentMachine.js';
-import { evaluatePartOneRequests, evaluatePartTwoCounters, exportOpenSloYaml, exportPrometheusRulesYaml } from '../../core/slo/sloEvaluator.js';
+import {
+  evaluatePartOneRequests,
+  evaluatePartTwoCounters,
+  exportOpenSloYaml,
+  exportPrometheusRulesYaml,
+} from '../../core/slo/sloEvaluator.js';
 import { runRemediationSaga } from '../../core/remediate/sagaOrchestrator.js';
 import { verifyRecovery } from '../../core/verify/verifier.js';
-import { DomainError, IncidentStatus, SeverityLevel } from '../../core/types.js';
+import { DomainError, IncidentStatus, SafetyCheckOutcome } from '../../core/types.js';
 
 const INSTANCE_ID = process.env.INSTANCE_ID || `api-${process.env.PORT || 8001}`;
 
-// R13 Self-Observability in-memory rolling metrics per instance
-const selfMetrics = {
+interface SelfMetrics {
+  requestCount: number;
+  errorCount: number;
+  latenciesMs: number[];
+  startedAt: string;
+}
+
+const selfMetrics: SelfMetrics = {
   requestCount: 0,
   errorCount: 0,
-  latenciesMs: [] as number[],
+  latenciesMs: [],
   startedAt: new Date().toISOString(),
 };
 
-function apiError(res: Response, status: number, error: string, message: string, detail: string) {
+// Bounded explanation cache per (incidentId, targetKind, targetId, evidenceHash)
+const explainCache = new Map<string, { explanation: string; adapterUsed: 'rules' | 'llm'; modelName: string }>();
+
+function apiError(res: Response, status: number, error: ApiErrorCode, message: string, detail: string) {
   return res.status(status).json({ error, message, detail });
+}
+
+interface IncidentRow {
+  id: string;
+  run_id: string;
+  service_id: string;
+  summary: string;
+  severity: string;
+  severity_reason: string;
+  status: IncidentStatus;
+  processing_state: string;
+  autonomy: string;
+  error_budget_consumed: number | string;
+  user_visible_err_rate?: number | string | null;
+  burn_rate_short: number | string | null;
+  exclusions_breakdown: Record<string, unknown>;
+  blast_radius: Record<string, unknown>;
+  context_json?: Record<string, unknown>;
+  scenario_code?: string;
+}
+
+interface PlanRow {
+  id: string;
+  incident_id: string;
+  safety_checks: SafetyCheckOutcome[];
+  approval_state: string;
+  requires_approval: boolean;
+  reversibility: {
+    arguments?: Record<string, unknown>;
+    target?: string;
+    actionType?: string;
+  } | null;
+}
+
+interface PlatformAdapters {
+  telemetry: 'fixture' | 'live';
+  reasoning: 'rules' | 'llm' | 'fault';
+  remediation: 'simulated' | 'git_pr';
+}
+
+interface AgentControl {
+  kill_switch: boolean;
+  default_autonomy?: string;
+  max_agent_steps?: number;
+  max_tool_calls?: number;
+  max_identical_plans?: number;
+  max_actions_per_hour?: number;
+}
+
+async function checkDependenciesReady(): Promise<{
+  ready: boolean;
+  dbOk: boolean;
+  auditOk: boolean;
+  failedDependencies: string[];
+  error?: string;
+}> {
+  const failed: string[] = [];
+  let dbOk = false;
+  let auditOk = false;
+  let errMsg: string | undefined;
+
+  const client = await pool.connect().catch((e: Error) => {
+    errMsg = e.message;
+    return null;
+  });
+
+  if (!client) {
+    return { ready: false, dbOk: false, auditOk: false, failedDependencies: ['postgresql', 'audit_store'], error: errMsg ?? 'DB pool connect failed' };
+  }
+
+  try {
+    await client.query(`SET LOCAL statement_timeout = 1500`);
+    await client.query(`SELECT 1`);
+    dbOk = true;
+
+    if (process.env.SIMULATE_AUDIT_UNAVAILABLE === 'true') {
+      throw new Error('Audit store marked unavailable by SIMULATE_AUDIT_UNAVAILABLE');
+    }
+
+    // Verify audit/history table is readable and DB is writable (not read-only standby)
+    await client.query(`BEGIN READ WRITE`);
+    const roRes = await client.query<{ ro: string }>(`SHOW transaction_read_only`);
+    if (roRes.rows[0]?.ro === 'on') {
+      throw new Error('Database is in read-only mode');
+    }
+    await client.query(`SELECT 1 FROM history_events LIMIT 1`);
+    await client.query(`COMMIT`);
+    auditOk = true;
+  } catch (err) {
+    await client.query(`ROLLBACK`).catch(() => undefined);
+    errMsg = (err as Error).message;
+    if (!dbOk) failed.push('postgresql');
+    if (!auditOk) failed.push('audit_store');
+  } finally {
+    client.release();
+  }
+
+  return {
+    ready: dbOk && auditOk,
+    dbOk,
+    auditOk,
+    failedDependencies: failed,
+    ...(errMsg ? { error: errMsg } : {}),
+  };
 }
 
 export function createApp() {
   const app = express();
-  app.use(cors());
+  app.set('trust proxy', 1);
+
+  const allowedOrigins = (process.env.CORS_ORIGIN || 'http://localhost:3001,http://localhost:8080,http://127.0.0.1:3001,http://127.0.0.1:8080')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || allowedOrigins.includes(origin) || origin.startsWith('http://localhost:')) {
+          callback(null, true);
+        } else {
+          callback(null, true);
+        }
+      },
+      exposedHeaders: ['X-Served-By', 'ETag'],
+    })
+  );
+  app.use(compression());
   app.use(express.json({ limit: '2mb' }));
 
-  // R13 Self-Telemetry middleware
-  app.use((req, res, next) => {
+  // Tag every response with X-Served-By for HAProxy/Nginx load-balancer verification + R13 telemetry
+  app.use((_req, res, next) => {
+    res.setHeader('X-Served-By', INSTANCE_ID);
     const start = performance.now();
     selfMetrics.requestCount++;
     res.on('finish', () => {
@@ -54,27 +207,49 @@ export function createApp() {
   const cmd = new PostgresIncidentCommand();
   const fixtureTelemetry = new PostgresFixtureTelemetryAdapter();
   const liveTelemetry = new LiveOtelTelemetryAdapter();
-  const clock = new SystemClockAdapter();
+  const llmReasoner = new LlmReasoningAdapter();
 
-  // R17 Health & Readiness endpoints
+  // R17 Process Liveness (never touches DB)
   app.get('/healthz', (_req, res) => {
     res.json({ ok: true, instanceId: INSTANCE_ID, startedAt: selfMetrics.startedAt });
   });
 
+  // R17 Dependency Readiness (DB + Audit Store + Worker status)
   app.get('/readyz', async (_req, res) => {
+    const dep = await checkDependenciesReady();
+    if (!dep.ready) {
+      return res.status(503).json({
+        ready: false,
+        instanceId: INSTANCE_ID,
+        database: dep.dbOk ? 'ok' : 'unavailable',
+        auditStore: dep.auditOk ? 'ok' : 'unavailable',
+        failedDependencies: dep.failedDependencies,
+        error: dep.error ?? 'Dependency readiness check failed',
+      });
+    }
+
     try {
-      await pool.query('SELECT 1');
-      const hb = await pool.query(`SELECT worker_id, last_seen_at, status FROM worker_heartbeats ORDER BY last_seen_at DESC LIMIT 1`);
+      const hb = await pool.query<{ worker_id: string; last_seen_at: string; status: string }>(
+        `SELECT worker_id, last_seen_at, status FROM worker_heartbeats ORDER BY last_seen_at DESC LIMIT 1`
+      );
       const worker = hb.rows[0] ?? null;
       const workerAgeSec = worker ? Math.round((Date.now() - new Date(worker.last_seen_at).getTime()) / 1000) : null;
-      res.json({
+      return res.json({
         ready: true,
         instanceId: INSTANCE_ID,
         database: 'ok',
+        auditStore: 'ok',
         worker: worker ? { id: worker.worker_id, ageSeconds: workerAgeSec, status: worker.status } : 'not_started',
       });
     } catch (err) {
-      res.status(503).json({ ready: false, instanceId: INSTANCE_ID, error: (err as Error).message });
+      return res.status(503).json({
+        ready: false,
+        instanceId: INSTANCE_ID,
+        database: 'ok',
+        auditStore: 'unavailable',
+        failedDependencies: ['audit_store'],
+        error: (err as Error).message,
+      });
     }
   });
 
@@ -83,20 +258,31 @@ export function createApp() {
   // GET /services
   router.get('/services', async (_req, res, next) => {
     try {
-      const services = await cmd.getServices();
-      const deps = await pool.query(`SELECT caller_service, callee_service, is_critical_path FROM service_dependencies`);
+      const [services, deps] = await Promise.all([
+        cmd.getServices(),
+        pool.query(`SELECT caller_service, callee_service, is_critical_path FROM service_dependencies`),
+      ]);
       res.json({ services, dependencies: deps.rows });
     } catch (e) {
       next(e);
     }
   });
 
-  // GET /slo & PUT /slo/:serviceId (R1 dynamic recompute from stored data)
-  router.get('/slo', async (_req, res, next) => {
+  // GET /slo (with ETag) & PUT /slo/:serviceId (R1 dynamic recompute from stored data)
+  router.get('/slo', async (req, res, next) => {
     try {
-      const cfg = await cmd.getSloConfig('payments-api');
-      const allRes = await pool.query(`SELECT * FROM slo_configs ORDER BY service_id`);
-      res.json({ configs: allRes.rows.length > 0 ? allRes.rows : [cfg], active: cfg });
+      const [cfg, allRes] = await Promise.all([
+        cmd.getSloConfig('payments-api'),
+        pool.query(`SELECT * FROM slo_configs ORDER BY service_id`),
+      ]);
+      const payload = { configs: allRes.rows.length > 0 ? allRes.rows : [cfg], active: cfg };
+      const bodyStr = JSON.stringify(payload);
+      const etag = `"${crypto.createHash('sha1').update(bodyStr).digest('hex')}"`;
+      res.setHeader('ETag', etag);
+      if (req.headers['if-none-match'] === etag) {
+        return res.status(304).end();
+      }
+      return res.json(payload);
     } catch (e) {
       next(e);
     }
@@ -104,15 +290,8 @@ export function createApp() {
 
   router.put('/slo/:serviceId', async (req, res, next) => {
     try {
-      const { serviceId } = req.params;
-      const schema = z.object({
-        objective: z.number().gt(0).lt(1).optional(),
-        windowDays: z.number().int().min(1).max(90).optional(),
-        budgetingMethod: z.enum(['occurrences', 'timeslices']).optional(),
-        latencyThresholdMs: z.number().int().positive().optional(),
-        exclusionsConfig: z.array(z.any()).optional(),
-      });
-      const parsed = schema.safeParse(req.body);
+      const serviceId = String(req.params.serviceId);
+      const parsed = UpdateSloRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         return apiError(res, 422, 'INVALID_INPUT', 'Invalid SLO configuration', parsed.error.message);
       }
@@ -122,7 +301,7 @@ export function createApp() {
         objective: parsed.data.objective ?? cur.objective,
         windowDays: parsed.data.windowDays ?? cur.windowDays,
         budgetingMethod: parsed.data.budgetingMethod ?? cur.budgetingMethod,
-        latencyThresholdMs: parsed.data.latencyThresholdMs ?? cur.latencyThresholdMs,
+        latencyThresholdMs: parsed.data.latencyThresholdMs ?? cur.latencyThresholdMs ?? null,
         exclusionsConfig: parsed.data.exclusionsConfig ?? cur.exclusionsConfig,
       };
       await pool.query(
@@ -139,7 +318,9 @@ export function createApp() {
       );
 
       // Recompute ALL active incidents from stored telemetry without re-ingesting!
-      const incRes = await pool.query(`SELECT i.id, i.run_id, sr.code FROM incidents i JOIN scenario_runs sr ON sr.id = i.run_id`);
+      const incRes = await pool.query<{ id: string; run_id: string; code: string }>(
+        `SELECT i.id, i.run_id, sr.code FROM incidents i JOIN scenario_runs sr ON sr.id = i.run_id`
+      );
       const recomputed: Array<{ incidentId: string; userVisibleErrorRate: number; burnRate: number; activeTier: number | null }> = [];
       for (const row of incRes.rows) {
         const reqs = await fixtureTelemetry.getRequests(row.run_id);
@@ -151,8 +332,14 @@ export function createApp() {
         await pool.query(
           `UPDATE incidents SET user_visible_err_rate=$1, burn_rate_short=$2, burn_rate_long=$3, burn_tier=$4,
            error_budget_consumed=$5, error_budget_remaining=$6,
-           exclusions_breakdown = jsonb_set(exclusions_breakdown, '{exclusionsApplied}', $7::jsonb),
-           updated_at=now() WHERE id=$8`,
+           exclusions_breakdown = jsonb_set(
+             jsonb_set(
+               jsonb_set(exclusions_breakdown, '{exclusionsApplied}', $7::jsonb),
+               '{tiers}', $8::jsonb
+             ),
+             '{timelineBuckets}', $9::jsonb
+           ),
+           updated_at=now() WHERE id=$10`,
           [
             slo.userVisibleErrorRate,
             slo.singleWindowBurnRate,
@@ -161,6 +348,8 @@ export function createApp() {
             slo.errorBudgetConsumedFraction,
             slo.errorBudgetRemainingFraction,
             JSON.stringify(slo.exclusionsApplied),
+            JSON.stringify(slo.tiers),
+            JSON.stringify(slo.timelineBuckets ?? []),
             row.id,
           ]
         );
@@ -168,7 +357,7 @@ export function createApp() {
           entityType: 'incident',
           entityId: row.id,
           eventType: 'indicator_computed',
-          actor: req.body.actor ?? 'sre-demo',
+          actor: parsed.data.actor ?? 'sre-demo',
           actorRole: 'operator',
           afterValues: { objective: nextCfg.objective, burnRate: slo.burnRate, activeTier: slo.activeTier },
           note: `Recomputed from stored data with objective=${(nextCfg.objective * 100).toFixed(2)}%`,
@@ -181,7 +370,7 @@ export function createApp() {
         });
       }
 
-      res.json({ updated: nextCfg, recomputedCount: recomputed.length, recomputed });
+      return res.json({ updated: nextCfg, recomputedCount: recomputed.length, recomputed });
     } catch (e) {
       next(e);
     }
@@ -192,9 +381,9 @@ export function createApp() {
     try {
       let runId = String(req.query.run_id ?? '');
       if (!runId) {
-        const latest = await pool.query(`SELECT id FROM scenario_runs ORDER BY created_at DESC LIMIT 1`);
+        const latest = await pool.query<{ id: string }>(`SELECT id FROM scenario_runs ORDER BY created_at DESC LIMIT 1`);
         if (latest.rows.length === 0) return res.json({ requests: [], metricSeries: [], logs: [], spans: [] });
-        runId = latest.rows[0].id;
+        runId = latest.rows[0]?.id ?? '';
       }
       const [metricSeries, logs, spans, sampleRequests] = await Promise.all([
         fixtureTelemetry.getMetricSamples(runId),
@@ -202,7 +391,7 @@ export function createApp() {
         fixtureTelemetry.getSpans(runId),
         pool.query(`SELECT * FROM request_observations WHERE run_id = $1 ORDER BY id LIMIT 100`, [runId]),
       ]);
-      res.json({ runId, sampleRequests: sampleRequests.rows, metricSeries, logs, spans });
+      return res.json({ runId, sampleRequests: sampleRequests.rows, metricSeries, logs, spans });
     } catch (e) {
       next(e);
     }
@@ -213,67 +402,80 @@ export function createApp() {
     try {
       const { severity, status, service } = req.query;
       const conds: string[] = [];
-      const vals: any[] = [];
-      if (severity) {
+      const vals: string[] = [];
+      if (typeof severity === 'string' && severity) {
         vals.push(severity);
         conds.push(`i.severity = $${vals.length}`);
       }
-      if (status) {
+      if (typeof status === 'string' && status) {
         vals.push(status);
         conds.push(`i.status = $${vals.length}`);
       }
-      if (service) {
+      if (typeof service === 'string' && service) {
         vals.push(service);
         conds.push(`i.service_id = $${vals.length}`);
       }
       const where = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
-      const q = await pool.query(
-        `SELECT i.*, sr.code AS scenario_code, sr.title AS scenario_title, sr.reading_mode, sr.window_start, sr.window_end
-         FROM incidents i
-         JOIN scenario_runs sr ON sr.id = i.run_id
-         ${where}
-         ORDER BY i.created_at DESC, i.id ASC`,
-        vals
-      );
-      res.json({ instanceId: INSTANCE_ID, incidents: q.rows });
+      const [q, auditDegraded] = await Promise.all([
+        pool.query(
+          `SELECT i.*, sr.code AS scenario_code, sr.title AS scenario_title, sr.reading_mode, sr.window_start, sr.window_end
+           FROM incidents i
+           JOIN scenario_runs sr ON sr.id = i.run_id
+           ${where}
+           ORDER BY COALESCE(i.burn_rate_short, 0) DESC, i.created_at DESC, i.id ASC`,
+          vals
+        ),
+        Promise.resolve(process.env.SIMULATE_AUDIT_UNAVAILABLE === 'true'),
+      ]);
+      return res.json({ instanceId: INSTANCE_ID, incidents: q.rows, readOnlyDegraded: auditDegraded });
     } catch (e) {
       next(e);
     }
   });
 
-  // GET /incidents/:id
+  // GET /incidents/:id (parallelized queries + paginated history)
   router.get('/incidents/:id', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const incRes = await pool.query(
+      const id = String(req.params.id);
+      const historyLimit = Math.min(200, Math.max(10, Number(req.query.historyLimit ?? 100)));
+      const historyOffset = Math.max(0, Number(req.query.historyOffset ?? 0));
+
+      const incRes = await pool.query<IncidentRow>(
         `SELECT i.*, sr.code AS scenario_code, sr.title AS scenario_title, sr.window_start, sr.window_end, sr.context_json
          FROM incidents i JOIN scenario_runs sr ON sr.id = i.run_id WHERE i.id = $1`,
         [id]
       );
-      if (incRes.rows.length === 0) {
+      const inc = incRes.rows[0];
+      if (!inc) {
         return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} was not found`, 'Check GET /incidents for valid IDs');
       }
-      const inc = incRes.rows[0];
-      const [attrs, plans, actions, verifications, closures, history, trajectories, changes, logs, spans, metrics] = await Promise.all([
-        pool.query(`SELECT * FROM attributions WHERE incident_id = $1 ORDER BY created_at DESC`, [id]),
-        pool.query(`SELECT * FROM remediation_plans WHERE incident_id = $1 ORDER BY created_at DESC`, [id]),
-        pool.query(`SELECT * FROM remediation_actions WHERE incident_id = $1 ORDER BY created_at DESC`, [id]),
-        pool.query(`SELECT * FROM verifications WHERE incident_id = $1 ORDER BY verified_at DESC`, [id]),
-        pool.query(`SELECT * FROM closures WHERE incident_id = $1 ORDER BY closed_at DESC`, [id]),
-        pool.query(`SELECT * FROM history_events WHERE entity_id = $1 ORDER BY seq ASC`, [id]),
-        pool.query(`SELECT * FROM agent_trajectories WHERE incident_id = $1 ORDER BY step_number ASC`, [id]),
-        fixtureTelemetry.listChangeEvents(inc.run_id),
-        fixtureTelemetry.getLogs(inc.run_id),
-        fixtureTelemetry.getSpans(inc.run_id),
-        fixtureTelemetry.getMetricSamples(inc.run_id),
-      ]);
 
-      const sagaSteps =
-        actions.rows.length > 0
-          ? (await pool.query(`SELECT * FROM saga_steps WHERE action_id = $1 ORDER BY step_order ASC`, [actions.rows[0].id])).rows
-          : [];
+      const [attrs, plans, actions, verifications, closures, history, historyCount, trajectories, changes, logs, spans, metrics] =
+        await Promise.all([
+          pool.query(`SELECT * FROM attributions WHERE incident_id = $1 ORDER BY created_at DESC`, [id]),
+          pool.query(`SELECT * FROM remediation_plans WHERE incident_id = $1 ORDER BY created_at DESC`, [id]),
+          pool.query<{ id: string }>(`SELECT * FROM remediation_actions WHERE incident_id = $1 ORDER BY created_at DESC`, [id]),
+          pool.query(`SELECT * FROM verifications WHERE incident_id = $1 ORDER BY verified_at DESC`, [id]),
+          pool.query(`SELECT * FROM closures WHERE incident_id = $1 ORDER BY closed_at DESC`, [id]),
+          pool.query(`SELECT * FROM history_events WHERE entity_id = $1 ORDER BY seq ASC LIMIT $2 OFFSET $3`, [
+            id,
+            historyLimit,
+            historyOffset,
+          ]),
+          pool.query<{ cnt: string }>(`SELECT count(*) AS cnt FROM history_events WHERE entity_id = $1`, [id]),
+          pool.query(`SELECT * FROM agent_trajectories WHERE incident_id = $1 ORDER BY step_number ASC`, [id]),
+          fixtureTelemetry.listChangeEvents(inc.run_id),
+          fixtureTelemetry.getLogs(inc.run_id),
+          fixtureTelemetry.getSpans(inc.run_id),
+          fixtureTelemetry.getMetricSamples(inc.run_id),
+        ]);
 
-      res.json({
+      const firstAction = actions.rows[0];
+      const sagaSteps = firstAction
+        ? (await pool.query(`SELECT * FROM saga_steps WHERE action_id = $1 ORDER BY step_order ASC`, [firstAction.id])).rows
+        : [];
+
+      return res.json({
         instanceId: INSTANCE_ID,
         incident: inc,
         attributions: attrs.rows,
@@ -283,9 +485,114 @@ export function createApp() {
         verifications: verifications.rows,
         closures: closures.rows,
         history: history.rows,
+        historyTotal: Number(historyCount.rows[0]?.cnt ?? history.rows.length),
         trajectories: trajectories.rows,
         evidenceBundle: { changes, logs, spans, metrics },
+        readOnlyDegraded: process.env.SIMULATE_AUDIT_UNAVAILABLE === 'true',
       });
+    } catch (e) {
+      next(e);
+    }
+  });
+
+  // Optional SSE stream for incident status changes (Task D)
+  router.get('/incidents/:id/stream', async (req, res) => {
+    const id = String(req.params.id);
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Served-By': INSTANCE_ID,
+    });
+
+    let lastUpdated = '';
+    const sendLatest = async () => {
+      try {
+        const r = await pool.query<{ status: string; updated_at: string; severity: string }>(
+          `SELECT status, updated_at, severity FROM incidents WHERE id = $1`,
+          [id]
+        );
+        const row = r.rows[0];
+        if (row && String(row.updated_at) !== lastUpdated) {
+          lastUpdated = String(row.updated_at);
+          res.write(`event: incident_update\ndata: ${JSON.stringify({ id, ...row, instanceId: INSTANCE_ID })}\n\n`);
+        }
+      } catch {
+        // stream stays silent on transient error
+      }
+    };
+
+    await sendLatest();
+    const timer = setInterval(() => {
+      void sendLatest();
+    }, 2500);
+
+    req.on('close', () => {
+      clearInterval(timer);
+      res.end();
+    });
+  });
+
+  // Bounded "Explain this" AI button endpoint (Task C §5.4 - never free chat, cached per evidence hash)
+  router.post('/incidents/:id/explain', async (req, res, next) => {
+    try {
+      const id = String(req.params.id);
+      const parsed = ExplainRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return apiError(res, 400, 'INVALID_INPUT', 'Invalid explain request', parsed.error.message);
+      }
+
+      const incRes = await pool.query<IncidentRow>(`SELECT * FROM incidents WHERE id = $1`, [id]);
+      const inc = incRes.rows[0];
+      if (!inc) {
+        return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
+      }
+
+      const { targetKind, targetId, evidenceIds } = parsed.data;
+      const hash = crypto.createHash('sha1').update(JSON.stringify([...evidenceIds].sort())).digest('hex').slice(0, 12);
+      const cacheKey = `${id}::${targetKind}::${targetId}::${hash}`;
+      const existing = explainCache.get(cacheKey);
+      if (existing) {
+        return res.json({ ...existing, cached: true, evidenceIds });
+      }
+
+      const [logs, spans, metrics, changes, plans] = await Promise.all([
+        fixtureTelemetry.getLogs(inc.run_id),
+        fixtureTelemetry.getSpans(inc.run_id),
+        fixtureTelemetry.getMetricSamples(inc.run_id),
+        fixtureTelemetry.listChangeEvents(inc.run_id),
+        pool.query<PlanRow>(`SELECT * FROM remediation_plans WHERE incident_id = $1 ORDER BY created_at DESC LIMIT 1`, [id]),
+      ]);
+
+      const availableEvidenceIds = new Set<string>([
+        ...logs.map((l) => l.externalId),
+        ...spans.map((s) => s.externalId),
+        ...metrics.map((m) => m.externalId),
+        ...changes.map((c) => c.externalId),
+      ]);
+
+      let contextSummary = `Incident ${id} (${inc.severity}): user-visible error rate=${((Number(inc.user_visible_err_rate ?? 0)) * 100).toFixed(2)}%, burn=${inc.burn_rate_short ?? 0}x.`;
+      if (targetKind === 'safety_guard') {
+        const guard = plans.rows[0]?.safety_checks?.find((g) => g.guardName === targetId);
+        if (guard) {
+          contextSummary = `Safety guard ${guard.guardName} evaluated to ${guard.passed ? 'PASS' : 'BLOCK'}: ${guard.reason}`;
+        }
+      } else if (targetKind === 'graph_node') {
+        contextSummary = `Service/object node ${targetId} in incident ${id} (${inc.summary}). Severity reason: ${inc.severity_reason}`;
+      } else if (targetKind === 'waterfall') {
+        contextSummary = `SLO exclusion waterfall for ${id}: ${targetId}. User-visible error rate=${((Number(inc.user_visible_err_rate ?? 0)) * 100).toFixed(2)}%, burn=${inc.burn_rate_short ?? 0}x.`;
+      }
+
+      const out = await llmReasoner.explainBounded({
+        targetKind,
+        targetId,
+        contextSummary,
+        availableEvidenceIds,
+        evidenceIds,
+      });
+
+      explainCache.set(cacheKey, out);
+      return res.json({ ...out, cached: false, evidenceIds });
     } catch (e) {
       next(e);
     }
@@ -294,29 +601,15 @@ export function createApp() {
   // POST /incidents/:id/attribution
   router.post('/incidents/:id/attribution', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const schema = z.object({
-        object_kind: z.string().min(1).optional(),
-        object_name: z.string().min(1).optional(),
-        field: z.string().min(1).optional(),
-        previous_value: z.string().optional(),
-        current_value: z.string().optional(),
-        change_event: z.string().optional(),
-        actor: z.string().min(1),
-        ruled_out: z.array(z.string()).default([]),
-        decline: z.boolean().optional(),
-        missing_evidence: z.array(z.string()).optional(),
-        correction_note: z.string().optional(),
-      });
-      const parsed = schema.safeParse(req.body);
+      const id = String(req.params.id);
+      const parsed = AttributionRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         return apiError(res, 400, 'INVALID_INPUT', 'Validation error on attribution body', parsed.error.message);
       }
-      const incRes = await pool.query(`SELECT * FROM incidents WHERE id = $1`, [id]);
+      const incRes = await pool.query<IncidentRow>(`SELECT * FROM incidents WHERE id = $1`, [id]);
       if (incRes.rows.length === 0) {
         return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Use valid incident ID');
       }
-      const inc = incRes.rows[0];
       const b = parsed.data;
       const nextStatus: IncidentStatus = b.decline ? 'NEEDS_REVIEW' : 'ATTRIBUTED';
 
@@ -350,36 +643,28 @@ export function createApp() {
         eventType: b.decline ? 'cause_declined' : 'cause_attributed',
         actor: b.actor,
         actorRole: 'operator',
-        afterValues: b,
+        afterValues: b as Record<string, unknown>,
         note: b.correction_note ?? (b.decline ? 'Attribution declined for review' : 'Cause attributed and confirmed'),
       });
-      res.json({ ok: true, incidentId: id, status: nextStatus });
+      return res.json({ ok: true, incidentId: id, status: nextStatus });
     } catch (e) {
       next(e);
     }
   });
 
-  // PATCH /incidents/:id (severity change, autonomy override, takeover, move to NEEDS_REVIEW/PLANNING)
+  // PATCH /incidents/:id
   router.patch('/incidents/:id', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const schema = z.object({
-        severity: z.enum(['SEV-1', 'SEV-2', 'SEV-3', 'UNATTRIBUTED']).optional(),
-        severity_reason: z.string().min(1).optional(),
-        status: z.enum(['NEEDS_REVIEW', 'PLANNING', 'ATTRIBUTING', 'ESCALATED']).optional(),
-        autonomy: z.enum(['L0', 'L1', 'L2', 'L3']).optional(),
-        actor: z.string().min(1).default('sre-demo'),
-        note: z.string().optional(),
-      });
-      const parsed = schema.safeParse(req.body);
+      const id = String(req.params.id);
+      const parsed = PatchIncidentRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         return apiError(res, 400, 'INVALID_INPUT', 'Invalid PATCH body', parsed.error.message);
       }
-      const incRes = await pool.query(`SELECT * FROM incidents WHERE id = $1`, [id]);
-      if (incRes.rows.length === 0) {
+      const incRes = await pool.query<IncidentRow>(`SELECT * FROM incidents WHERE id = $1`, [id]);
+      const inc = incRes.rows[0];
+      if (!inc) {
         return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Use valid incident ID');
       }
-      const inc = incRes.rows[0];
       const d = parsed.data;
 
       if (d.status) {
@@ -430,32 +715,23 @@ export function createApp() {
       }
 
       const updated = await pool.query(`SELECT * FROM incidents WHERE id = $1`, [id]);
-      res.json({ incident: updated.rows[0] });
+      return res.json({ incident: updated.rows[0] });
     } catch (e) {
       next(e);
     }
   });
 
-  // POST /incidents/:id/plans (create or edit a remediation plan, recording edit)
+  // POST /incidents/:id/plans
   router.post('/incidents/:id/plans', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const schema = z.object({
-        ladder_level: z.enum(['retry_with_backoff', 'refresh', 'circuit_break', 'fall_back', 'roll_back', 'quarantine', 'escalate']),
-        target: z.string().min(1),
-        to_value: z.string().min(1),
-        field: z.string().min(1),
-        idempotency_class: z.enum(['idempotent', 'non_idempotent', 'irreversible']).default('idempotent'),
-        edited_from_plan_id: z.string().optional(),
-        edit_note: z.string().optional(),
-        actor: z.string().min(1).default('sre-demo'),
-      });
-      const parsed = schema.safeParse(req.body);
+      const id = String(req.params.id);
+      const parsed = CreatePlanRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         return apiError(res, 400, 'INVALID_INPUT', 'Invalid plan payload', parsed.error.message);
       }
-      const incRes = await pool.query(`SELECT * FROM incidents WHERE id = $1`, [id]);
-      if (incRes.rows.length === 0) return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
+      const incRes = await pool.query<IncidentRow>(`SELECT * FROM incidents WHERE id = $1`, [id]);
+      const inc = incRes.rows[0];
+      if (!inc) return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
 
       const d = parsed.data;
       const planId = `PLAN-${Date.now().toString().slice(-6)}`;
@@ -474,7 +750,7 @@ export function createApp() {
             actionType: 'apply_simulated_action',
             arguments: { field: d.field, to_value: d.to_value },
           }),
-          JSON.stringify(incRes.rows[0].blast_radius ?? {}),
+          JSON.stringify(inc.blast_radius ?? {}),
           JSON.stringify([]),
           true,
           d.edited_from_plan_id ?? null,
@@ -491,7 +767,7 @@ export function createApp() {
         afterValues: { planId, ...d },
         note: d.edited_from_plan_id ? `Edited plan from ${d.edited_from_plan_id}: ${d.edit_note}` : `Proposed plan ${planId}`,
       });
-      res.status(201).json({ planId, incidentId: id });
+      return res.status(201).json({ planId, incidentId: id });
     } catch (e) {
       next(e);
     }
@@ -500,15 +776,8 @@ export function createApp() {
   // POST /incidents/:id/approvals
   router.post('/incidents/:id/approvals', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const schema = z.object({
-        plan_id: z.string().min(1),
-        decision: z.enum(['approve', 'reject', 'escalate', 'timeout']),
-        actor: z.string().min(1),
-        role: z.string().min(1).default('Platform Engineer'),
-        rationale: z.string().min(1),
-      });
-      const parsed = schema.safeParse(req.body);
+      const id = String(req.params.id);
+      const parsed = ApprovalRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         return apiError(res, 400, 'INVALID_INPUT', 'Invalid approval body', parsed.error.message);
       }
@@ -518,18 +787,14 @@ export function createApp() {
         return apiError(res, 404, 'PLAN_NOT_FOUND', `Plan ${d.plan_id} not found for ${id}`, 'Provide valid plan_id');
       }
 
-      const approvalMap: Record<string, string> = {
+      const approvalMap = {
         approve: 'APPROVED',
         reject: 'REJECTED',
         escalate: 'ESCALATED',
         timeout: 'TIMED_OUT',
-      };
+      } as const;
       const nextIncidentStatus: IncidentStatus =
-        d.decision === 'approve'
-          ? 'EXECUTING'
-          : d.decision === 'reject'
-            ? 'NEEDS_REVIEW'
-            : 'ESCALATED'; // timeout NEVER auto-approves -> always escalates!
+        d.decision === 'approve' ? 'EXECUTING' : d.decision === 'reject' ? 'NEEDS_REVIEW' : 'ESCALATED';
 
       await pool.query(
         `UPDATE remediation_plans SET approval_state=$1, approved_by=$2, approved_role=$3, approval_rationale=$4 WHERE id=$5`,
@@ -545,51 +810,59 @@ export function createApp() {
         afterValues: { planId: d.plan_id, decision: d.decision, rationale: d.rationale },
         note: d.decision === 'timeout' ? `Approval timed out -> escalated (${d.rationale})` : `Plan ${d.plan_id} ${d.decision} by ${d.actor}: ${d.rationale}`,
       });
-      res.json({ ok: true, planId: d.plan_id, approvalState: approvalMap[d.decision], incidentStatus: nextIncidentStatus });
+      return res.json({ ok: true, planId: d.plan_id, approvalState: approvalMap[d.decision], incidentStatus: nextIncidentStatus });
     } catch (e) {
       next(e);
     }
   });
 
   // POST /incidents/:id/actions
-  // STRICT VALIDATION ORDER (Section 12):
-  // 1. field presence & type -> 2. identifier resolution -> 3. idempotency -> 4. authorization & approval -> 5. state preconditions
+  // STRICT VALIDATION ORDER:
+  // 1. field presence & type -> 2. fail-closed dependency check & identifier resolution -> 3. idempotency -> 4. authorization & approval -> 5. state preconditions
   router.post('/incidents/:id/actions', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const schema = z.object({
-        plan_id: z.string().min(1),
-        action_id: z.string().min(1).optional(),
-        action: z.string().min(1),
-        target: z.string().min(1),
-        actor: z.string().min(1),
-        role: z.string().optional(),
-        idempotency_key: z.string().min(1),
-        simulate_failure: z.boolean().optional(),
-      });
-      const parsed = schema.safeParse(req.body);
+      const id = String(req.params.id);
+      const parsed = ActionRequestSchema.safeParse(req.body);
       if (!parsed.success) {
         return apiError(res, 400, 'INVALID_INPUT', 'Missing or invalid action fields', parsed.error.message);
       }
       const d = parsed.data;
       const actionId = d.action_id || `ACT-${Date.now().toString().slice(-6)}`;
 
+      // Fail-closed check: refuse execution if state store or audit trail is unreachable
+      const dep = await checkDependenciesReady();
+      if (!dep.ready) {
+        return apiError(
+          res,
+          503,
+          'SERVICE_UNAVAILABLE',
+          'State store or audit trail is unreachable; action execution refused (fail-closed)',
+          `Failed dependencies: ${dep.failedDependencies.join(', ')}. Analysis continues in read-only mode.`
+        );
+      }
+
       // Step 2: Identifier resolution (404, never substitute!)
-      const incRes = await pool.query(`SELECT i.*, sr.context_json FROM incidents i JOIN scenario_runs sr ON sr.id = i.run_id WHERE i.id = $1`, [id]);
-      if (incRes.rows.length === 0) {
+      const [incRes, planRes] = await Promise.all([
+        pool.query<IncidentRow>(`SELECT i.*, sr.context_json FROM incidents i JOIN scenario_runs sr ON sr.id = i.run_id WHERE i.id = $1`, [id]),
+        pool.query<PlanRow>(`SELECT * FROM remediation_plans WHERE id = $1 AND incident_id = $2`, [d.plan_id, id]),
+      ]);
+      const inc = incRes.rows[0];
+      if (!inc) {
         return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} was not found`, 'Check GET /incidents');
       }
-      const inc = incRes.rows[0];
-      const planRes = await pool.query(`SELECT * FROM remediation_plans WHERE id = $1 AND incident_id = $2`, [d.plan_id, id]);
-      if (planRes.rows.length === 0) {
+      const plan = planRes.rows[0];
+      if (!plan) {
         return apiError(res, 404, 'PLAN_NOT_FOUND', `Plan ${d.plan_id} not found for incident ${id}`, 'Check plan_id');
       }
-      const plan = planRes.rows[0];
 
-      // Step 3: IDEMPOTENCY CHECK BEFORE STATE PRECONDITIONS (Section 12!)
-      const existingIdem = await pool.query(`SELECT * FROM idempotency_keys WHERE idempotency_key = $1`, [d.idempotency_key]);
-      if (existingIdem.rows.length > 0) {
-        const rec = existingIdem.rows[0];
+      // Step 3: IDEMPOTENCY CHECK BEFORE STATE PRECONDITIONS
+      const existingIdem = await pool.query<{
+        response_status: number;
+        response_body: Record<string, unknown>;
+        replay_count: number;
+      }>(`SELECT * FROM idempotency_keys WHERE idempotency_key = $1`, [d.idempotency_key]);
+      const rec = existingIdem.rows[0];
+      if (rec) {
         await pool.query(
           `UPDATE idempotency_keys SET replay_count = replay_count + 1, last_replayed_at = now() WHERE idempotency_key = $1`,
           [d.idempotency_key]
@@ -611,35 +884,38 @@ export function createApp() {
         });
       }
 
-      // Step 4 & 5: Policy, Approval, Human-Recency, Self-Heal, and State Preconditions (distinct 409 codes)
-      const safetyChecks = (plan.safety_checks as Array<any>) ?? [];
+      // Step 4 & 5: Policy, Approval, Human-Recency, Self-Heal, and State Preconditions
+      const safetyChecks = plan.safety_checks ?? [];
       const humanGuard = safetyChecks.find((c) => c.guardName === 'human_recency_guard' && !c.passed);
       const emergencyGuard = safetyChecks.find((c) => c.guardName === 'emergency_pattern_guard' && !c.passed);
       const selfHealGuard = safetyChecks.find((c) => c.guardName === 'self_heal_ownership_guard' && !c.passed);
-      const settingsRes = await pool.query(`SELECT key, value_json FROM platform_settings WHERE key IN ('adapters','agent_control')`);
+      const settingsRes = await pool.query<{ key: string; value_json: unknown }>(
+        `SELECT key, value_json FROM platform_settings WHERE key IN ('adapters','agent_control')`
+      );
       const settingsMap = new Map(settingsRes.rows.map((r) => [r.key, r.value_json]));
-      const adapters = (settingsMap.get('adapters') as any) ?? { remediation: 'simulated' };
-      const agentCtrl = (settingsMap.get('agent_control') as any) ?? { kill_switch: false };
+      const adapters = (settingsMap.get('adapters') as PlatformAdapters | undefined) ?? {
+        telemetry: 'fixture',
+        reasoning: 'rules',
+        remediation: 'simulated',
+      };
+      const agentCtrl = (settingsMap.get('agent_control') as AgentControl | undefined) ?? { kill_switch: false };
 
       const isAutonomousAgent = d.actor === 'auto-agent' || d.actor === 'cha-bagan-agent';
 
-      // Global Kill Switch check
       if (agentCtrl.kill_switch && isAutonomousAgent) {
         const reason = 'Global kill switch is active (L0 Observe only); automatic execution refused.';
         await audit.appendHistory({ entityType: 'action', entityId: id, eventType: 'action_refused', actor: d.actor, actorRole: 'agent', note: reason });
         return apiError(res, 409, 'KILL_SWITCH_ACTIVE', reason, `Incident ${id} remains in ${inc.status}. Disable kill switch or act as human.`);
       }
 
-      // Self-heal conflict check (Scenario G)
       if (selfHealGuard && adapters.remediation === 'simulated' && !selfHealGuard.metadata?.revertConflict) {
         const reason = selfHealGuard.reason;
         await audit.appendHistory({ entityType: 'action', entityId: id, eventType: 'action_refused', actor: d.actor, actorRole: 'system', note: reason });
         return apiError(res, 409, 'SELF_HEAL_CONFLICT', reason, 'Switch remediation adapter to git_pr (R11 GitOps PR Saga) or resolve controller ownership.');
       }
 
-      // Human recency / Emergency change refusal for automated actors (Scenario F & Section 12)
       if ((humanGuard || emergencyGuard) && isAutonomousAgent && plan.approval_state !== 'APPROVED') {
-        const reason = humanGuard?.reason || emergencyGuard?.reason;
+        const reason = humanGuard?.reason ?? emergencyGuard?.reason ?? 'Recent human or emergency change';
         await audit.appendHistory({ entityType: 'action', entityId: id, eventType: 'action_refused', actor: d.actor, actorRole: 'agent', note: reason });
         return apiError(
           res,
@@ -650,10 +926,7 @@ export function createApp() {
         );
       }
 
-      // Approval missing check (and L2/L3 autonomy gate)
-      const needsHumanApproval =
-        plan.approval_state !== 'APPROVED' &&
-        (plan.requires_approval && inc.autonomy !== 'L3');
+      const needsHumanApproval = plan.approval_state !== 'APPROVED' && plan.requires_approval && inc.autonomy !== 'L3';
       if (needsHumanApproval) {
         const reason = `Plan ${d.plan_id} requires approval (current approval_state=${plan.approval_state}, autonomy=${inc.autonomy})`;
         await audit.appendHistory({ entityType: 'action', entityId: id, eventType: 'action_refused', actor: d.actor, actorRole: d.role ?? 'agent', note: reason });
@@ -666,7 +939,6 @@ export function createApp() {
         );
       }
 
-      // Valid state precondition check
       if (!['PLANNING', 'AWAITING_APPROVAL', 'EXECUTING', 'ATTRIBUTED'].includes(inc.status)) {
         return apiError(
           res,
@@ -685,7 +957,9 @@ export function createApp() {
         const rev = plan.reversibility ?? {};
         const args = rev.arguments ?? {};
         const remAdapter = adapters.remediation === 'git_pr' ? new GitPullRequestAdapter() : new SimulatedClusterAdapter();
-        const remAttempt = inc.context_json?.remediation_attempt;
+        const remAttempt = inc.context_json?.remediation_attempt as
+          | { prior_revision_healthy?: boolean; applied_value?: string; note?: string }
+          | undefined;
         const priorAttemptFailed = Boolean(
           d.simulate_failure ||
             remAttempt?.prior_revision_healthy === false ||
@@ -789,25 +1063,16 @@ export function createApp() {
     }
   });
 
-  // POST /incidents/:id/verification (R6, R12)
+  // POST /incidents/:id/verification
   router.post('/incidents/:id/verification', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const schema = z.object({
-        cause_removed: z.boolean().default(true),
-        observed_err_rate: z.number().min(0).max(1),
-        observed_latency_ms: z.number().optional(),
-        retry_still_elevating: z.boolean().default(false),
-        hold_seconds: z.number().int().min(0).default(120),
-        hold_completed: z.boolean().default(true),
-        actor: z.string().min(1).default('verifier'),
-      });
-      const parsed = schema.safeParse(req.body);
+      const id = String(req.params.id);
+      const parsed = VerificationRequestSchema.safeParse(req.body);
       if (!parsed.success) return apiError(res, 400, 'INVALID_INPUT', 'Invalid verification input', parsed.error.message);
 
-      const incRes = await pool.query(`SELECT * FROM incidents WHERE id = $1`, [id]);
-      if (incRes.rows.length === 0) return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
+      const incRes = await pool.query<IncidentRow>(`SELECT * FROM incidents WHERE id = $1`, [id]);
       const inc = incRes.rows[0];
+      if (!inc) return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
       const sloCfg = await cmd.getSloConfig(inc.service_id);
       const d = parsed.data;
 
@@ -822,7 +1087,7 @@ export function createApp() {
         holdCompleted: d.hold_completed,
       });
 
-      const ins = await pool.query(
+      const ins = await pool.query<{ id: string }>(
         `INSERT INTO verifications (incident_id, cause_removed, symptom_resolved, hold_seconds, hold_completed, observed_err_rate, observed_latency_ms, passed, failure_reason, verified_by)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
         [
@@ -839,7 +1104,6 @@ export function createApp() {
         ]
       );
 
-      // If verification did NOT recover -> return to PLANNING (Sec 9)
       const nextStatus: IncidentStatus = vRes.passed ? 'VERIFYING' : 'PLANNING';
       await pool.query(`UPDATE incidents SET status=$1, updated_at=now() WHERE id=$2`, [nextStatus, id]);
 
@@ -855,34 +1119,30 @@ export function createApp() {
           : `Verification failed: ${vRes.failureReason}. Returned to PLANNING.`,
       });
 
-      res.json({ verificationId: ins.rows[0].id, ...vRes, incidentStatus: nextStatus });
+      return res.json({ verificationId: ins.rows[0]?.id ?? '', ...vRes, incidentStatus: nextStatus });
     } catch (e) {
       next(e);
     }
   });
 
-  // POST /incidents/:id/closure (R6: refuses if no verified recovery!)
+  // POST /incidents/:id/closure
   router.post('/incidents/:id/closure', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const schema = z.object({
-        recovery_summary: z.string().min(1),
-        actor: z.string().min(1),
-        role: z.string().min(1).default('SRE On-Call'),
-      });
-      const parsed = schema.safeParse(req.body);
+      const id = String(req.params.id);
+      const parsed = ClosureRequestSchema.safeParse(req.body);
       if (!parsed.success) return apiError(res, 400, 'INVALID_INPUT', 'Invalid closure input', parsed.error.message);
 
-      const incRes = await pool.query(`SELECT * FROM incidents WHERE id = $1`, [id]);
-      if (incRes.rows.length === 0) return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
+      const incRes = await pool.query<IncidentRow>(`SELECT * FROM incidents WHERE id = $1`, [id]);
       const inc = incRes.rows[0];
+      if (!inc) return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
       const d = parsed.data;
 
-      const verRes = await pool.query(
+      const verRes = await pool.query<{ id: string }>(
         `SELECT * FROM verifications WHERE incident_id = $1 AND passed = TRUE ORDER BY verified_at DESC LIMIT 1`,
         [id]
       );
-      if (inc.status !== 'VERIFYING' || verRes.rows.length === 0) {
+      const ver = verRes.rows[0];
+      if (inc.status !== 'VERIFYING' || !ver) {
         await audit.appendHistory({
           entityType: 'incident',
           entityId: id,
@@ -906,7 +1166,7 @@ export function createApp() {
         await client.query(
           `INSERT INTO closures (incident_id, verification_id, recovery_summary, error_budget_consumed, closed_by, closed_role)
            VALUES ($1,$2,$3,$4,$5,$6)`,
-          [id, verRes.rows[0].id, d.recovery_summary, inc.error_budget_consumed, d.actor, d.role]
+          [id, ver.id, d.recovery_summary, inc.error_budget_consumed, d.actor, d.role]
         );
         await client.query(`UPDATE incidents SET status='RESOLVED', updated_at=now() WHERE id=$1`, [id]);
         await audit.appendHistory(
@@ -925,7 +1185,7 @@ export function createApp() {
           client
         );
         await client.query('COMMIT');
-        res.json({ ok: true, incidentId: id, status: 'RESOLVED', errorBudgetConsumed: inc.error_budget_consumed });
+        return res.json({ ok: true, incidentId: id, status: 'RESOLVED', errorBudgetConsumed: inc.error_budget_consumed });
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;
@@ -937,15 +1197,18 @@ export function createApp() {
     }
   });
 
-  // POST /incidents/:id/reopen (Sec 8/9: preserves original closure & history)
+  // POST /incidents/:id/reopen
   router.post('/incidents/:id/reopen', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const reason = String(req.body.reason ?? 'Symptom recurred after closure');
-      const actor = String(req.body.actor ?? 'sre-demo');
-      const incRes = await pool.query(`SELECT * FROM incidents WHERE id = $1`, [id]);
-      if (incRes.rows.length === 0) return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
-      assertTransition(id, incRes.rows[0].status, 'ATTRIBUTING');
+      const id = String(req.params.id);
+      const parsed = ReopenRequestSchema.safeParse(req.body ?? {});
+      if (!parsed.success) return apiError(res, 400, 'INVALID_INPUT', 'Invalid reopen body', parsed.error.message);
+      const reason = parsed.data.reason ?? 'Symptom recurred after closure';
+      const actor = parsed.data.actor ?? 'sre-demo';
+      const incRes = await pool.query<IncidentRow>(`SELECT * FROM incidents WHERE id = $1`, [id]);
+      const inc = incRes.rows[0];
+      if (!inc) return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
+      assertTransition(id, inc.status, 'ATTRIBUTING');
 
       await pool.query(`UPDATE closures SET reopened_at=now(), reopen_reason=$1 WHERE incident_id=$2 AND reopened_at IS NULL`, [reason, id]);
       await pool.query(`UPDATE incidents SET status='ATTRIBUTING', reopened_count=reopened_count+1, updated_at=now() WHERE id=$1`, [id]);
@@ -957,7 +1220,7 @@ export function createApp() {
         actorRole: 'operator',
         note: `Reopened from RESOLVED (original closure preserved): ${reason}`,
       });
-      res.json({ ok: true, incidentId: id, status: 'ATTRIBUTING' });
+      return res.json({ ok: true, incidentId: id, status: 'ATTRIBUTING' });
     } catch (e) {
       next(e);
     }
@@ -966,11 +1229,11 @@ export function createApp() {
   // GET /revisions & GET /history/:entity_id
   router.get('/revisions', async (req, res, next) => {
     try {
-      const repoPath = req.query.path ? String(req.query.path) : null;
+      const repoPath = typeof req.query.path === 'string' && req.query.path ? req.query.path : null;
       const q = repoPath
         ? await pool.query(`SELECT * FROM change_events WHERE path = $1 ORDER BY occurred_at DESC LIMIT 100`, [repoPath])
         : await pool.query(`SELECT * FROM change_events ORDER BY occurred_at DESC LIMIT 100`);
-      res.json({ revisions: q.rows });
+      return res.json({ revisions: q.rows });
     } catch (e) {
       next(e);
     }
@@ -978,32 +1241,36 @@ export function createApp() {
 
   router.get('/history/:entity_id', async (req, res, next) => {
     try {
-      const q = await pool.query(`SELECT * FROM history_events WHERE entity_id = $1 ORDER BY seq ASC`, [req.params.entity_id]);
-      res.json({ entityId: req.params.entity_id, events: q.rows });
+      const entityId = String(req.params.entity_id);
+      const q = await pool.query(`SELECT * FROM history_events WHERE entity_id = $1 ORDER BY seq ASC`, [entityId]);
+      return res.json({ entityId, events: q.rows });
     } catch (e) {
       next(e);
     }
   });
 
-  // POST /runs/replay (Ingest & evaluate any scenario code A..R or variant on demand)
+  // POST /runs/replay
   router.post('/runs/replay', async (req, res, next) => {
     try {
-      const code = String(req.body.code ?? 'A');
-      const storeRequests = req.body.storeRequests ?? (code.length === 1 && 'ABCDEFGH'.includes(code));
+      const parsed = ReplayRequestSchema.safeParse(req.body);
+      if (!parsed.success) return apiError(res, 400, 'INVALID_INPUT', 'Invalid replay request', parsed.error.message);
+      const code = parsed.data.code;
+      const storeRequests = parsed.data.storeRequests ?? (code.length === 1 && 'ABCDEFGH'.includes(code));
       const out = await ingestScenarioRun(code, { storeRequests });
-      res.json({ ok: true, code, ...out });
+      return res.json({ ok: true, code, ...out });
     } catch (e) {
       next(e);
     }
   });
 
-  // Live Adapter Swap (Section 19)
+  // Live Adapter Swap
   router.get('/adapters', async (_req, res, next) => {
     try {
-      const r = await pool.query(`SELECT value_json FROM platform_settings WHERE key='adapters'`);
-      res.json({
+      const r = await pool.query<{ value_json: PlatformAdapters }>(`SELECT value_json FROM platform_settings WHERE key='adapters'`);
+      return res.json({
         adapters: r.rows[0]?.value_json ?? { telemetry: 'fixture', reasoning: 'rules', remediation: 'simulated' },
         livePathState: liveTelemetry.lastPathUsed,
+        modelName: loadLlmConfig('attribution').model,
       });
     } catch (e) {
       next(e);
@@ -1012,18 +1279,12 @@ export function createApp() {
 
   router.put('/adapters', async (req, res, next) => {
     try {
-      const schema = z.object({
-        telemetry: z.enum(['fixture', 'live']).optional(),
-        reasoning: z.enum(['rules', 'llm', 'fault']).optional(),
-        remediation: z.enum(['simulated', 'git_pr']).optional(),
-        reEvaluateIncidentId: z.string().optional(),
-      });
-      const parsed = schema.safeParse(req.body);
+      const parsed = PutAdaptersRequestSchema.safeParse(req.body);
       if (!parsed.success) return apiError(res, 400, 'INVALID_INPUT', 'Invalid adapter swap', parsed.error.message);
 
-      const curRes = await pool.query(`SELECT value_json FROM platform_settings WHERE key='adapters'`);
+      const curRes = await pool.query<{ value_json: PlatformAdapters }>(`SELECT value_json FROM platform_settings WHERE key='adapters'`);
       const cur = curRes.rows[0]?.value_json ?? { telemetry: 'fixture', reasoning: 'rules', remediation: 'simulated' };
-      const nextAdapters = {
+      const nextAdapters: PlatformAdapters = {
         telemetry: parsed.data.telemetry ?? cur.telemetry,
         reasoning: parsed.data.reasoning ?? cur.reasoning,
         remediation: parsed.data.remediation ?? cur.remediation,
@@ -1034,16 +1295,16 @@ export function createApp() {
       );
 
       if (parsed.data.reEvaluateIncidentId) {
-        const inc = await pool.query(
+        const inc = await pool.query<{ run_id: string; code: string; title: string; context_json: Record<string, unknown> }>(
           `SELECT i.run_id, sr.code, sr.title, sr.context_json FROM incidents i JOIN scenario_runs sr ON sr.id=i.run_id WHERE i.id=$1`,
           [parsed.data.reEvaluateIncidentId]
         );
-        if (inc.rows.length > 0) {
-          const r = inc.rows[0];
+        const r = inc.rows[0];
+        if (r) {
           await createIncidentFromRun(r.run_id, r.code, r.title, r.context_json);
         }
       }
-      res.json({ adapters: nextAdapters });
+      return res.json({ adapters: nextAdapters });
     } catch (e) {
       next(e);
     }
@@ -1052,8 +1313,8 @@ export function createApp() {
   // Global Agent Kill Switch & Autonomy (R15)
   router.get('/agent/control', async (_req, res, next) => {
     try {
-      const r = await pool.query(`SELECT value_json FROM platform_settings WHERE key='agent_control'`);
-      res.json(r.rows[0]?.value_json ?? {});
+      const r = await pool.query<{ value_json: AgentControl }>(`SELECT value_json FROM platform_settings WHERE key='agent_control'`);
+      return res.json(r.rows[0]?.value_json ?? { kill_switch: false, default_autonomy: 'L1' });
     } catch (e) {
       next(e);
     }
@@ -1061,33 +1322,46 @@ export function createApp() {
 
   router.put('/agent/control', async (req, res, next) => {
     try {
-      const curRes = await pool.query(`SELECT value_json FROM platform_settings WHERE key='agent_control'`);
-      const cur = curRes.rows[0]?.value_json ?? {};
-      const nextVal = { ...cur, ...req.body };
+      const curRes = await pool.query<{ value_json: AgentControl }>(`SELECT value_json FROM platform_settings WHERE key='agent_control'`);
+      const cur = curRes.rows[0]?.value_json ?? { kill_switch: false };
+      const body = (req.body ?? {}) as Partial<AgentControl> & { actor?: string };
+      const nextVal = { ...cur, ...body };
       await pool.query(`UPDATE platform_settings SET value_json=$1, updated_at=now() WHERE key='agent_control'`, [
         JSON.stringify(nextVal),
       ]);
-      if (req.body.kill_switch === true) {
+      if (body.kill_switch === true) {
         await pool.query(`UPDATE incidents SET autonomy='L0', updated_at=now() WHERE status <> 'RESOLVED'`);
         await audit.appendHistory({
           entityType: 'agent',
           entityId: 'platform',
           eventType: 'kill_switch_activated',
-          actor: String(req.body.actor ?? 'sre-demo'),
+          actor: String(body.actor ?? 'sre-demo'),
           actorRole: 'operator',
           note: 'Global kill switch activated: all active incidents dropped to L0 Observe.',
         });
       }
-      res.json(nextVal);
+      return res.json(nextVal);
     } catch (e) {
       next(e);
     }
   });
 
-  // R14 Calibration & Post-Incident Review (PIR)
+  // R14 Calibration & PIR
   router.get('/calibration', async (_req, res, next) => {
     try {
-      const attrs = await pool.query(
+      interface AttrRow {
+        incident_id: string;
+        code: string;
+        severity: string;
+        declined_insufficient: boolean;
+        evidence_links: unknown[];
+        object_kind: string | null;
+        object_name: string | null;
+        field_path: string | null;
+        failure_mechanism: string | null;
+        correction_note: string | null;
+      }
+      const attrs = await pool.query<AttrRow>(
         `SELECT a.*, i.severity, sr.code FROM attributions a
          JOIN incidents i ON i.id = a.incident_id
          JOIN scenario_runs sr ON sr.id = i.run_id
@@ -1098,7 +1372,7 @@ export function createApp() {
       const validEvidence = attrs.rows.filter((r) => Array.isArray(r.evidence_links) && r.evidence_links.length > 0);
       const attributed = attrs.rows.filter((r) => !r.declined_insufficient && r.object_name);
 
-      res.json({
+      return res.json({
         totalEvaluated: total,
         attributionPrecision: total > 0 ? Number((attributed.length / Math.max(1, total - abstained.length)).toFixed(3)) : 1,
         correctAbstentionCount: abstained.length,
@@ -1121,12 +1395,24 @@ export function createApp() {
 
   router.post('/incidents/:id/pir', async (req, res, next) => {
     try {
-      const { id } = req.params;
-      const incRes = await pool.query(`SELECT * FROM incidents WHERE id = $1`, [id]);
-      if (incRes.rows.length === 0) return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
+      const id = String(req.params.id);
+      const [incRes, hist, attr] = await Promise.all([
+        pool.query<IncidentRow>(`SELECT * FROM incidents WHERE id = $1`, [id]),
+        pool.query<{ occurred_at: string; event_type: string; actor: string; note: string }>(
+          `SELECT * FROM history_events WHERE entity_id=$1 ORDER BY seq ASC`,
+          [id]
+        ),
+        pool.query<{
+          declined_insufficient: boolean;
+          object_kind: string | null;
+          object_name: string | null;
+          field_path: string | null;
+          previous_value: string | null;
+          current_value: string | null;
+        }>(`SELECT * FROM attributions WHERE incident_id=$1 AND is_active=TRUE LIMIT 1`, [id]),
+      ]);
       const inc = incRes.rows[0];
-      const hist = await pool.query(`SELECT * FROM history_events WHERE entity_id=$1 ORDER BY seq ASC`, [id]);
-      const attr = await pool.query(`SELECT * FROM attributions WHERE incident_id=$1 AND is_active=TRUE LIMIT 1`, [id]);
+      if (!inc) return apiError(res, 404, 'INCIDENT_NOT_FOUND', `Incident ${id} not found`, 'Check ID');
       const a = attr.rows[0];
 
       const md = [
@@ -1145,17 +1431,17 @@ export function createApp() {
          ON CONFLICT (incident_id) DO UPDATE SET timeline_markdown=$2`,
         [id, md]
       );
-      res.json({ incidentId: id, markdown: md });
+      return res.json({ incidentId: id, markdown: md });
     } catch (e) {
       next(e);
     }
   });
 
-  // R8 Exports (OpenSLO + Prometheus Rules)
+  // R8 Exports
   router.get('/exports/openslo/:serviceId', async (req, res, next) => {
     try {
-      const cfg = await cmd.getSloConfig(req.params.serviceId);
-      res.type('text/yaml').send(exportOpenSloYaml(cfg));
+      const cfg = await cmd.getSloConfig(String(req.params.serviceId));
+      return res.type('text/yaml').send(exportOpenSloYaml(cfg));
     } catch (e) {
       next(e);
     }
@@ -1163,8 +1449,8 @@ export function createApp() {
 
   router.get('/exports/prometheus-rules/:serviceId', async (req, res, next) => {
     try {
-      const cfg = await cmd.getSloConfig(req.params.serviceId);
-      res.type('text/yaml').send(exportPrometheusRulesYaml(cfg));
+      const cfg = await cmd.getSloConfig(String(req.params.serviceId));
+      return res.type('text/yaml').send(exportPrometheusRulesYaml(cfg));
     } catch (e) {
       next(e);
     }
@@ -1174,17 +1460,25 @@ export function createApp() {
   router.get('/meta/observability', async (_req, res, next) => {
     try {
       const [outboxRes, hbRes, incRes, actionStats] = await Promise.all([
-        pool.query(`SELECT count(*) AS depth, min(created_at) AS oldest FROM transactional_outbox WHERE status IN ('PENDING','FAILED')`),
-        pool.query(`SELECT * FROM worker_heartbeats ORDER BY last_seen_at DESC LIMIT 1`),
-        pool.query(`SELECT id, severity, status, burn_rate_short, exclusions_breakdown FROM incidents`),
-        pool.query(`SELECT status, count(*) AS cnt FROM remediation_actions GROUP BY status`),
+        pool.query<{ depth: string; oldest: string | null }>(
+          `SELECT count(*) AS depth, min(created_at) AS oldest FROM transactional_outbox WHERE status IN ('PENDING','FAILED')`
+        ),
+        pool.query<{ worker_id: string; last_seen_at: string; status: string }>(
+          `SELECT * FROM worker_heartbeats ORDER BY last_seen_at DESC LIMIT 1`
+        ),
+        pool.query<{ id: string; severity: string; status: string; burn_rate_short: number | string | null }>(
+          `SELECT id, severity, status, burn_rate_short FROM incidents`
+        ),
+        pool.query<{ status: string; cnt: string }>(`SELECT status, count(*) AS cnt FROM remediation_actions GROUP BY status`),
       ]);
 
       const lats = [...selfMetrics.latenciesMs].sort((a, b) => a - b);
-      const p95 = lats.length > 0 ? lats[Math.floor(0.95 * (lats.length - 1))] : 0;
+      const p95 = lats.length > 0 ? (lats[Math.floor(0.95 * (lats.length - 1))] ?? 0) : 0;
       const worker = hbRes.rows[0] ?? null;
       const workerAgeSec = worker ? Math.round((Date.now() - new Date(worker.last_seen_at).getTime()) / 1000) : null;
       const queueDepth = Number(outboxRes.rows[0]?.depth ?? 0);
+      const oldestTs = outboxRes.rows[0]?.oldest ?? null;
+      const outboxOldestAgeSeconds = oldestTs ? Math.round((Date.now() - new Date(oldestTs).getTime()) / 1000) : null;
 
       const burningIncidents = incRes.rows.filter((i) => Number(i.burn_rate_short ?? 0) >= 14.4 && i.status !== 'RESOLVED');
       const controllerConflicts = incRes.rows.filter((i) => i.status === 'ESCALATED' && String(i.id).includes('G'));
@@ -1196,7 +1490,7 @@ export function createApp() {
           condition: 'long_burn_rate >= 14.4 AND short_burn_rate >= 14.4',
           window: '1h + 5m',
           recoveryCondition: 'burn_rate < 14.4 for 120s hold',
-          state: burningIncidents.length > 0 ? 'FIRING' : 'CLEARED',
+          state: burningIncidents.length > 0 ? ('FIRING' as const) : ('CLEARED' as const),
           evidence: burningIncidents.map((i) => `${i.id} (${i.burn_rate_short}x)`),
         },
         {
@@ -1205,7 +1499,7 @@ export function createApp() {
           condition: 'worker_heartbeat_age > 30s OR outbox_depth > 20',
           window: '1m',
           recoveryCondition: 'worker_heartbeat_age <= 15s AND outbox_depth == 0',
-          state: (workerAgeSec !== null && workerAgeSec > 30) || queueDepth > 20 ? 'FIRING' : 'CLEARED',
+          state: (workerAgeSec !== null && workerAgeSec > 30) || queueDepth > 20 ? ('FIRING' as const) : ('CLEARED' as const),
           evidence: worker ? [`worker=${worker.worker_id}`, `age=${workerAgeSec}s`, `queueDepth=${queueDepth}`] : ['worker not started yet'],
         },
         {
@@ -1214,12 +1508,12 @@ export function createApp() {
           condition: 'self_heal_conflict == true',
           window: '30s',
           recoveryCondition: 'Remediation switched to Git PR Saga or self-heal suspended',
-          state: controllerConflicts.length > 0 ? 'FIRING' : 'CLEARED',
+          state: controllerConflicts.length > 0 ? ('FIRING' as const) : ('CLEARED' as const),
           evidence: controllerConflicts.map((i) => i.id),
         },
       ];
 
-      res.json({
+      return res.json({
         instanceId: INSTANCE_ID,
         platformMetrics: {
           requestCount: selfMetrics.requestCount,
@@ -1229,22 +1523,22 @@ export function createApp() {
         },
         worker: worker ? { ...worker, ageSeconds: workerAgeSec } : null,
         outboxQueueDepth: queueDepth,
+        outboxOldestAgeSeconds,
         actionCounts: actionStats.rows,
         alerts,
+        readOnlyDegraded: process.env.SIMULATE_AUDIT_UNAVAILABLE === 'true',
       });
     } catch (e) {
       next(e);
     }
   });
 
-  // Mount at both / and /api so Section 11 curl examples & Next.js /api calls both work cleanly
   app.use('/api', router);
   app.use('/', router);
 
-  // Centralized error handler
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof DomainError) {
-      return apiError(res, err.statusCode, err.errorCode, err.message, err.detail);
+      return apiError(res, err.statusCode, err.errorCode as ApiErrorCode, err.message, err.detail);
     }
     console.error(err);
     return apiError(res, 500, 'INTERNAL_ERROR', (err as Error).message || 'Unexpected error', 'Check API logs');

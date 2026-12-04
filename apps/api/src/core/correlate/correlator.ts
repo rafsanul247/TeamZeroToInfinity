@@ -126,7 +126,9 @@ export function correlateTelemetry(params: {
     const flag = cs.labels.response_flags ?? '-';
     const reporter = cs.labels.reporter ?? 'destination';
     const pts = cs.points.map((p) => p.value ?? 0);
-    const delta = pts.length >= 2 ? Math.max(0, pts[pts.length - 1] - pts[Math.max(0, pts.length - 31)]) : 0;
+    const lastVal = pts[pts.length - 1] ?? 0;
+    const prevVal = pts[Math.max(0, pts.length - 31)] ?? 0;
+    const delta = pts.length >= 2 ? Math.max(0, lastVal - prevVal) : 0;
     if (delta <= 0) continue;
     const key = `${flag}::${reporter}`;
     const cur = flagMap.get(key) ?? { flag, reporter, count: 0 };
@@ -158,12 +160,14 @@ export function correlateTelemetry(params: {
   if (metricSamples.length === 0 && counters.length > 0) {
     const topCounter =
       counters.find((c) => c.metricName.includes('overflow') || c.metricName.includes('ejections')) ?? counters[0];
-    evidenceLinks.push({
-      kind: 'metric',
-      id: topCounter.id ?? topCounter.metricName,
-      label: `${topCounter.metricName} (${JSON.stringify(topCounter.labels)})`,
-      query: `sum(increase(${topCounter.metricName}[30m]))`,
-    });
+    if (topCounter) {
+      evidenceLinks.push({
+        kind: 'metric',
+        id: topCounter.id ?? topCounter.metricName,
+        label: `${topCounter.metricName} (${JSON.stringify(topCounter.labels)})`,
+        query: `sum(increase(${topCounter.metricName}[30m]))`,
+      });
+    }
   }
   for (const log of logs.slice(0, 3)) {
     evidenceLinks.push({

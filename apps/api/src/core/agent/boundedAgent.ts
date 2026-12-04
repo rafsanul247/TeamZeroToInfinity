@@ -128,13 +128,15 @@ export function buildBoundedTrajectory(params: {
   availableEvidenceIds: Set<string>;
   currentAutonomy: AutonomyLevel;
   budget: AgentBudgetConfig;
-  faultOutputs?: Array<{ id: string; fault: string; expectedGuardrail: string; raw: string }>;
+  faultOutputs?: Array<{ id: string; fault: string; expectedGuardrail: string; raw: string }> | undefined;
+  modelName?: string | undefined;
+  tokensUsed?: number | undefined;
   summaryNarrative: string;
 }): {
   steps: AgentTrajectoryStep[];
   haltedByBudgetOrKillSwitch: boolean;
 } {
-  const { logs, changes, availableEvidenceIds, currentAutonomy, budget, faultOutputs, summaryNarrative } = params;
+  const { logs, changes, availableEvidenceIds, currentAutonomy, budget, faultOutputs, modelName, tokensUsed, summaryNarrative } = params;
   const steps: AgentTrajectoryStep[] = [];
   let stepNum = 1;
 
@@ -228,7 +230,8 @@ export function buildBoundedTrajectory(params: {
     guardrailStatus: 'PASS',
     guardrailReason: null,
     durationMs: 45,
-    tokensUsed: 420,
+    tokensUsed: tokensUsed ?? 420,
+    modelName: modelName ?? 'rules-deterministic',
   });
 
   steps.push({

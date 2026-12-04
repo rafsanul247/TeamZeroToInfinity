@@ -1,0 +1,10 @@
+services:
+  lb:
+    image: haproxy:3.0-alpine
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./infra/haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

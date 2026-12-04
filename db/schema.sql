@@ -434,6 +434,7 @@ CREATE TABLE IF NOT EXISTS history_events (
   note              TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_history_entity ON history_events (entity_id, seq);
+CREATE INDEX IF NOT EXISTS idx_history_entity_time ON history_events (entity_id, occurred_at DESC);
 
 CREATE OR REPLACE FUNCTION prevent_history_mutation() RETURNS TRIGGER AS $$
 BEGIN
@@ -486,6 +487,7 @@ CREATE TABLE IF NOT EXISTS agent_trajectories (
   guardrail_reason  TEXT,
   duration_ms       INTEGER NOT NULL DEFAULT 0,
   tokens_used       INTEGER NOT NULL DEFAULT 0,
+  model_name        TEXT,
   created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_traj_incident_step ON agent_trajectories (incident_id, step_number);

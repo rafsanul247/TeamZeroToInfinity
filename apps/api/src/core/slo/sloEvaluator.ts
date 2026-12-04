@@ -185,7 +185,31 @@ export function evaluatePartOneRequests(
 
   // Latency p99 from kept requests
   const latencies = kept.map((r) => r.latencyMs).sort((a, b) => a - b);
-  const p99 = latencies.length > 0 ? latencies[Math.min(latencies.length - 1, Math.floor(0.99 * latencies.length))] : null;
+  const p99 = latencies.length > 0 ? (latencies[Math.min(latencies.length - 1, Math.floor(0.99 * latencies.length))] ?? null) : null;
+
+  // Build 1-minute timeline buckets for raw vs user-visible error rate
+  const bucketMap = new Map<string, { rawTotal: number; rawErr: number; userTotal: number; userErr: number }>();
+  for (const r of requests) {
+    const minTs = r.observedAt.slice(0, 16) + ':00.000Z';
+    const b = bucketMap.get(minTs) ?? { rawTotal: 0, rawErr: 0, userTotal: 0, userErr: 0 };
+    b.rawTotal++;
+    if (r.outcome === 'error') b.rawErr++;
+    const excluded = config.exclusionsConfig.some((rule) => matchesExclusion(r, rule));
+    if (!excluded) {
+      b.userTotal++;
+      if (r.outcome === 'error') b.userErr++;
+    }
+    bucketMap.set(minTs, b);
+  }
+  const timelineBuckets = Array.from(bucketMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([ts, b]) => ({
+      ts,
+      rawErrorRate: b.rawTotal > 0 ? b.rawErr / b.rawTotal : 0,
+      userVisibleErrorRate: b.userTotal > 0 ? b.userErr / b.userTotal : 0,
+      rawCount: b.rawTotal,
+      userVisibleCount: b.userTotal,
+    }));
 
   return {
     serviceId: config.serviceId,
@@ -205,6 +229,8 @@ export function evaluatePartOneRequests(
     shedRate: totalRawRequests > 0 ? shedCount / totalRawRequests : 0,
     canaryErrorCount,
     canaryErrorRate: canaryTotal > 0 ? canaryErrorCount / canaryTotal : 0,
+    canaryTotal,
+    timelineBuckets,
     singleWindowBurnRate: Number(burnRate.toFixed(2)),
     longWindowBurnRate: Number(burnRate.toFixed(2)),
     burnRate: Number(burnRate.toFixed(2)),
@@ -284,13 +310,13 @@ export function evaluatePartTwoCounters(
 
     for (let i = 0; i < deltas.length; i++) {
       const d = deltas[i];
-      if (d === null) continue;
+      if (d === null || d === undefined) continue;
       if (isAggregateInbound || isCallerRejection) {
-        perMinTotal[i] += d;
-        if (isErr) perMinRawErr[i] += d;
-        if (isShed) perMinShed[i] += d;
-        if (isCanary && isErr) perMinCanaryErr[i] += d;
-        if (isErr && !isShed && !isCanary) perMinUserErr[i] += d;
+        perMinTotal[i] = (perMinTotal[i] ?? 0) + d;
+        if (isErr) perMinRawErr[i] = (perMinRawErr[i] ?? 0) + d;
+        if (isShed) perMinShed[i] = (perMinShed[i] ?? 0) + d;
+        if (isCanary && isErr) perMinCanaryErr[i] = (perMinCanaryErr[i] ?? 0) + d;
+        if (isErr && !isShed && !isCanary) perMinUserErr[i] = (perMinUserErr[i] ?? 0) + d;
       }
       if (isAggregateInbound || isRouteSlice) {
         rStat.total += d;
@@ -309,7 +335,7 @@ export function evaluatePartTwoCounters(
   const sumSlice = (arr: number[], mins: number) => {
     const start = Math.max(0, arr.length - mins);
     let s = 0;
-    for (let i = start; i < arr.length; i++) s += arr[i];
+    for (let i = start; i < arr.length; i++) s += arr[i] ?? 0;
     return s;
   };
 
@@ -353,9 +379,10 @@ export function evaluatePartTwoCounters(
   let timesliceBadMinutes = 0;
   let timesliceTotalMinutes = 0;
   for (let i = 0; i < pointsCount; i++) {
-    if (perMinTotal[i] <= 0) continue;
+    const tot = perMinTotal[i] ?? 0;
+    if (tot <= 0) continue;
     timesliceTotalMinutes++;
-    if (perMinUserErr[i] / perMinTotal[i] > allowedErrRate) {
+    if ((perMinUserErr[i] ?? 0) / tot > allowedErrRate) {
       timesliceBadMinutes++;
     }
   }
@@ -417,6 +444,22 @@ export function evaluatePartTwoCounters(
   const activeTier = tiers.find((t) => t.firing)?.tier ?? null;
   const t1 = tiers[0];
 
+  // Sample last 30m of 1-min counter buckets for UI timeline
+  const sampleTs = reqSeries[0]?.points ?? [];
+  const tlStart = Math.max(0, pointsCount - 30);
+  const timelineBuckets = Array.from({ length: Math.max(0, pointsCount - tlStart) }, (_, offset) => {
+    const idx = tlStart + offset;
+    const tot = perMinTotal[idx] ?? 0;
+    const uTot = Math.max(0, tot - (perMinShed[idx] ?? 0));
+    return {
+      ts: sampleTs[idx]?.ts ?? new Date(Date.now() - (pointsCount - idx) * 60000).toISOString(),
+      rawErrorRate: tot > 0 ? (perMinRawErr[idx] ?? 0) / tot : 0,
+      userVisibleErrorRate: uTot > 0 ? (perMinUserErr[idx] ?? 0) / uTot : 0,
+      rawCount: Math.round(tot),
+      userVisibleCount: Math.round(uTot),
+    };
+  });
+
   return {
     serviceId: config.serviceId,
     objective: config.objective,
@@ -435,6 +478,7 @@ export function evaluatePartTwoCounters(
     shedRate: activeTotal > 0 ? activeShed / activeTotal : 0,
     canaryErrorCount: Math.round(activeCanaryErr),
     canaryErrorRate: 0,
+    timelineBuckets,
     singleWindowBurnRate: t1 ? t1.shortBurnRate : Number(burnRate.toFixed(2)),
     longWindowBurnRate: t1 ? t1.longBurnRate : Number(burnRate.toFixed(2)),
     burnRate: Number(burnRate.toFixed(2)),

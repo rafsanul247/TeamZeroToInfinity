@@ -5,13 +5,22 @@
   "scripts": {
     "dev": "next dev -p 3001",
     "build": "next build",
-    "start": "next start -p 3001"
+    "start": "next start -p 3001",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
+    "@cha-bagan/contracts": "*",
+    "@dagrejs/dagre": "1.1.4",
+    "@tanstack/react-query": "5.74.4",
+    "@xyflow/react": "12.5.6",
+    "clsx": "2.1.1",
     "lucide-react": "^0.475.0",
+    "motion": "12.6.3",
     "next": "^15.1.7",
     "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "react-dom": "^19.0.0",
+    "recharts": "2.15.2",
+    "zod": "^3.24.2"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4.0.9",
