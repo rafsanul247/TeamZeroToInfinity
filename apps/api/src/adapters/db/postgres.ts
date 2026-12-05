@@ -8,6 +8,7 @@ import {
   AuditEventInput,
   AuditStorePort,
   ClockPort,
+  GitOpsPullRequestRecord,
   IncidentCommandPort,
   NotificationPort,
 } from '../../core/ports/index.js';
@@ -36,6 +37,36 @@ export const pool = new Pool({
     ? { rejectUnauthorized: false }
     : undefined,
 });
+
+export async function persistGitOpsPullRequest(
+  record: GitOpsPullRequestRecord,
+  actionId: string,
+  incidentId: string,
+  client: PoolClient
+): Promise<void> {
+  await client.query(
+    `INSERT INTO gitops_pull_requests
+     (id, action_id, incident_id, repository, file_path, base_branch, branch_name, commit_sha, object_kind, object_name, field_path, before_value, after_value, controller_owner, controller_status)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+    [
+      record.id,
+      actionId,
+      incidentId,
+      record.repository,
+      record.filePath,
+      record.baseBranch,
+      record.branchName,
+      record.commitSha,
+      record.objectKind,
+      record.objectName,
+      record.fieldPath,
+      record.beforeValue,
+      record.afterValue,
+      record.controllerOwner,
+      record.controllerStatus,
+    ]
+  );
+}
 
 export class SystemClockAdapter implements ClockPort {
   now(): Date {

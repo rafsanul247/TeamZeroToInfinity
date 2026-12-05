@@ -1,5 +1,4 @@
-import { RemediationPort } from '../ports/index.js';
-import { RemediationExecutionRequest } from '../ports/index.js';
+import { GitOpsPullRequestRecord, RemediationExecutionRequest, RemediationPort } from '../ports/index.js';
 
 export interface SagaStepRecord {
   stepOrder: number;
@@ -15,6 +14,8 @@ export async function runRemediationSaga(params: {
   priorAttemptFailed?: boolean;
 }): Promise<{
   succeeded: boolean;
+  needsReview?: boolean;
+  pullRequest?: GitOpsPullRequestRecord;
   steps: SagaStepRecord[];
   beforeState: Record<string, unknown>;
   afterState: Record<string, unknown>;
@@ -56,7 +57,6 @@ export async function runRemediationSaga(params: {
   const step0 = steps[0]!;
   const step1 = steps[1]!;
   const step2 = steps[2]!;
-  const step3 = steps[3]!;
 
   if (priorAttemptFailed) {
     step1.status = 'FAILED';
@@ -77,6 +77,8 @@ export async function runRemediationSaga(params: {
     step0.status = 'COMPENSATED';
     return {
       succeeded: false,
+      ...(execRes.requiresReview ? { needsReview: true } : {}),
+      ...(execRes.pullRequest ? { pullRequest: execRes.pullRequest } : {}),
       steps,
       beforeState: execRes.beforeState,
       afterState: execRes.afterState,
@@ -85,13 +87,22 @@ export async function runRemediationSaga(params: {
   }
 
   step1.status = 'DONE';
-  step1.details = { ...step1.details, prNumber: execRes.prNumber ?? null };
+  step1.details = {
+    ...step1.details,
+    prNumber: execRes.prNumber ?? null,
+    pullRequest: execRes.pullRequest ?? null,
+  };
   step2.status = 'DONE';
-  step2.details = { synced: true, adapter: execRes.adapterUsed };
-  step3.status = 'DONE';
+  step2.details = {
+    synced: execRes.pullRequest?.controllerStatus === 'SIMULATED_SYNCED',
+    adapter: execRes.adapterUsed,
+    controllerOwner: execRes.pullRequest?.controllerOwner ?? null,
+    note: execRes.note,
+  };
 
   return {
     succeeded: true,
+    ...(execRes.pullRequest ? { pullRequest: execRes.pullRequest } : {}),
     steps,
     beforeState: execRes.beforeState,
     afterState: execRes.afterState,

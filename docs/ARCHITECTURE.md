@@ -40,7 +40,7 @@ flowchart TB
     - Command Center & Incident Detail UI (8-stage flow rail, React Flow + dagre causal graph, exclusion waterfall, two-window burn gauge, timeline, budget ring, safety strip, verify/close, trajectory scrubber, light/dark + EN/বাংলা toggle).
     - HAProxy active-check configuration (`infra/haproxy/haproxy.cfg`, `docker-compose.yml`) and `scripts/lb-failover-check.ts`. *(Labeled `implemented` rather than `measured` for the container hop because the Docker Desktop Linux engine daemon was offline during verification.)*
   - **Simulated**:
-    - Kubernetes cluster mutations (`SimulatedClusterAdapter`) and GitHub PR creation (`GitPullRequestAdapter`).
+    - Kubernetes cluster mutations (`SimulatedClusterAdapter`) and local GitOps branch/DB PR records (`GitPullRequestAdapter` + `SimulatedGitOpsController`); no live cluster or GitHub request.
     - Fixture telemetry replay (`fixtures/`) with automatic failover probing on Prometheus/Loki/Tempo (`LiveOtelTelemetryAdapter`).
   - **Measured**:
     - `npm run typecheck`, `npm run lint`, `npm test` (10/10 tests passing), and `npm run build` all verified passing on this workspace.

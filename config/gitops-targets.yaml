@@ -1,0 +1,8 @@
+targets:
+  - object_kind: DestinationRule
+    object_name: ledger-service
+    repo: infra/mesh
+    file_path: destination-rules/ledger-service.yaml
+    field_path: trafficPolicy.connectionPool.tcp.maxConnections
+    yaml_field_path: spec.trafficPolicy.connectionPool.tcp.maxConnections
+    controller_owner: argocd

@@ -20,8 +20,10 @@ import {
 import {
   PostgresAuditStore,
   PostgresIncidentCommand,
+  persistGitOpsPullRequest,
   pool,
 } from '../db/postgres.js';
+import { executeBoundedL3IfEligible } from '../db/autonomousRunner.js';
 import { createIncidentFromRun, ingestScenarioRun } from '../db/seeder.js';
 import { PostgresFixtureTelemetryAdapter } from '../telemetry/fixtureAdapter.js';
 import { LiveOtelTelemetryAdapter } from '../telemetry/liveOtelAdapter.js';
@@ -712,6 +714,9 @@ export function createApp() {
           afterValues: { autonomy: d.autonomy },
           note: d.note ?? `Operator set autonomy to ${d.autonomy}`,
         });
+        if (d.autonomy === 'L3') {
+          await executeBoundedL3IfEligible(id);
+        }
       }
 
       const updated = await pool.query(`SELECT * FROM incidents WHERE id = $1`, [id]);
@@ -993,12 +998,15 @@ export function createApp() {
             d.target,
             JSON.stringify(args),
             d.idempotency_key,
-            sagaRes.succeeded ? 'SUCCEEDED' : 'FAILED',
+            sagaRes.needsReview ? 'NEEDS_REVIEW' : sagaRes.succeeded ? 'SUCCEEDED' : 'FAILED',
             JSON.stringify(sagaRes.beforeState),
             JSON.stringify(sagaRes.afterState),
             d.actor,
           ]
         );
+        if (sagaRes.pullRequest) {
+          await persistGitOpsPullRequest(sagaRes.pullRequest, actionId, id, client);
+        }
 
         for (const st of sagaRes.steps) {
           await client.query(
@@ -1008,13 +1016,21 @@ export function createApp() {
           );
         }
 
-        const nextStatus: IncidentStatus = sagaRes.succeeded ? 'VERIFYING' : 'ESCALATED';
+        const nextStatus: IncidentStatus = sagaRes.needsReview
+          ? 'NEEDS_REVIEW'
+          : sagaRes.succeeded
+            ? 'VERIFYING'
+            : 'ESCALATED';
         await client.query(`UPDATE incidents SET status=$1, updated_at=now() WHERE id=$2`, [nextStatus, id]);
 
         await client.query(
           `INSERT INTO transactional_outbox (aggregate_type, aggregate_id, event_type, payload, status)
            VALUES ('remediation_action', $1, $2, $3, 'PENDING')`,
-          [actionId, sagaRes.succeeded ? 'action_executed_notify' : 'action_escalated_notify', JSON.stringify({ incidentId: id, actionId, nextStatus })]
+          [
+            actionId,
+            sagaRes.needsReview ? 'action_needs_review_notify' : sagaRes.succeeded ? 'action_executed_notify' : 'action_escalated_notify',
+            JSON.stringify({ incidentId: id, actionId, nextStatus, pullRequest: sagaRes.pullRequest ?? null }),
+          ]
         );
 
         const responseBody = {
@@ -1022,9 +1038,10 @@ export function createApp() {
           incidentId: id,
           planId: d.plan_id,
           actionId,
-          status: sagaRes.succeeded ? 'SUCCEEDED' : 'FAILED',
+          status: sagaRes.needsReview ? 'NEEDS_REVIEW' : sagaRes.succeeded ? 'SUCCEEDED' : 'FAILED',
           nextIncidentStatus: nextStatus,
           sagaSteps: sagaRes.steps,
+          ...(sagaRes.pullRequest ? { pullRequest: sagaRes.pullRequest } : {}),
           note: sagaRes.note,
           servedByInstance: INSTANCE_ID,
         };
@@ -1033,14 +1050,21 @@ export function createApp() {
         await client.query(
           `INSERT INTO idempotency_keys (idempotency_key, incident_id, action_id, request_hash, response_status, response_body)
            VALUES ($1,$2,$3,$4,$5,$6)`,
-          [d.idempotency_key, id, actionId, reqHash, sagaRes.succeeded ? 200 : 502, JSON.stringify(responseBody)]
+          [
+            d.idempotency_key,
+            id,
+            actionId,
+            reqHash,
+            sagaRes.needsReview ? 409 : sagaRes.succeeded ? 200 : 502,
+            JSON.stringify(responseBody),
+          ]
         );
 
         await audit.appendHistory(
           {
             entityType: 'action',
             entityId: id,
-            eventType: sagaRes.succeeded ? 'action_executed' : 'incident_escalated',
+            eventType: sagaRes.needsReview ? 'action_requires_review' : sagaRes.succeeded ? 'action_executed' : 'incident_escalated',
             actor: d.actor,
             actorRole: d.role ?? 'operator',
             beforeValues: sagaRes.beforeState,
@@ -1051,7 +1075,7 @@ export function createApp() {
         );
 
         await client.query('COMMIT');
-        return res.status(sagaRes.succeeded ? 200 : 502).json(responseBody);
+        return res.status(sagaRes.needsReview ? 409 : sagaRes.succeeded ? 200 : 502).json(responseBody);
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;

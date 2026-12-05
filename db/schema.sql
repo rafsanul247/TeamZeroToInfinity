@@ -341,6 +341,26 @@ CREATE TABLE IF NOT EXISTS remediation_actions (
   created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+CREATE TABLE IF NOT EXISTS gitops_pull_requests (
+  id                TEXT PRIMARY KEY,
+  action_id         TEXT NOT NULL UNIQUE REFERENCES remediation_actions(id) ON DELETE CASCADE,
+  incident_id       TEXT NOT NULL REFERENCES incidents(id) ON DELETE CASCADE,
+  repository        TEXT NOT NULL,
+  file_path         TEXT NOT NULL,
+  base_branch       TEXT NOT NULL,
+  branch_name       TEXT NOT NULL,
+  commit_sha        TEXT NOT NULL,
+  object_kind       TEXT NOT NULL,
+  object_name       TEXT NOT NULL,
+  field_path        TEXT NOT NULL,
+  before_value      TEXT NOT NULL,
+  after_value       TEXT NOT NULL,
+  controller_owner  TEXT NOT NULL,
+  controller_status TEXT NOT NULL CHECK (controller_status IN ('SIMULATED_SYNCED', 'NEEDS_REVIEW')),
+  status            TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'CLOSED', 'MERGED')),
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 CREATE TABLE IF NOT EXISTS saga_steps (
   id                UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   action_id         TEXT NOT NULL REFERENCES remediation_actions(id) ON DELETE CASCADE,

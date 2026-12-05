@@ -76,12 +76,30 @@ export interface RemediationExecutionRequest {
   idempotencyKey: string;
 }
 
+export interface GitOpsPullRequestRecord {
+  id: string;
+  repository: string;
+  filePath: string;
+  baseBranch: string;
+  branchName: string;
+  commitSha: string;
+  objectKind: string;
+  objectName: string;
+  fieldPath: string;
+  beforeValue: string;
+  afterValue: string;
+  controllerOwner: string;
+  controllerStatus: 'SIMULATED_SYNCED' | 'NEEDS_REVIEW';
+}
+
 export interface RemediationExecutionResult {
   executed: boolean;
   adapterUsed: 'simulated' | 'git_pr';
   beforeState: Record<string, unknown>;
   afterState: Record<string, unknown>;
+  requiresReview?: boolean | undefined;
   prNumber?: string | undefined;
+  pullRequest?: GitOpsPullRequestRecord | undefined;
   note: string;
 }
 

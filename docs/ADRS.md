@@ -4,9 +4,9 @@
 - **Decision**: Place all SLO math, correlation, mechanism-first attribution, Chain-of-Responsibility safety gates, Saga orchestration, State Machine, and agent guardrails inside `apps/api/src/core/` with zero imports of `express`, `pg`, `zod`, LLM SDKs, or telemetry clients.
 - **Consequences**: Adapters (`postgres.ts`, `fixtureAdapter.ts`, `liveOtelAdapter.ts`, `llm/rules/fault` reasoning, `simulated/git_pr` remediation) can be swapped live by configuration (`PUT /api/adapters`). `tests/arch.test.ts` fails CI if `core/` violates the boundary.
 
-## ADR-002: Avoiding Fighting the GitOps Controller (Field-Level PR Saga vs Out-of-Band Patch)
-- **Decision**: Self-healing controllers (Argo CD / Flux) revert out-of-band `kubectl` / simulated patches within 30s (or silently after 10m in Flux), creating flapping loops. Our `SelfHealOwnershipGuard` & `SyncWindowGuard` block out-of-band execution unless a `deny` sync window is active (`gitops-sync-window`). Remediation runs through `GitPullRequestAdapter` as a Saga (`safety_chain -> open_revert_pr -> ci_and_controller_sync -> await_verification`) using **field-level YAML patching** so later `EMERGENCY-` commits on the same file are never reverted (`gitops-revert-conflict`).
-- **Consequences**: Every remediation is compensable in reverse if CI or sync fails.
+## ADR-002: Local GitOps Sandbox and Review-Only Unknown Targets
+- **Decision**: `GitPullRequestAdapter` resolves exact object/field mappings from `config/gitops-targets.yaml`, creates an isolated local branch/commit with `simple-git`, and records a local PR in PostgreSQL. `SimulatedGitOpsController` validates the mapped YAML; it never contacts GitHub or a live controller. Unknown objects or field mismatches transition to `NEEDS_REVIEW`.
+- **Consequences**: The main checkout is not changed. Real GitHub PR creation and live sync remain a proposed adapter; only explicit, mapped fields are patchable.
 
 ## ADR-003: Code-Enforced Guardrails Outside the Model
 - **Decision**: A prompt is never treated as a guardrail. Untrusted inputs (logs, commits, span attributes) pass an input injection detector (`Scenario Q`). Model output passes JSON schema parsing, DB existence checking of every cited evidence ID, an allowlisted tool gate, an immutable Policy Safety Chain, and a per-incident step/loop budget (`Scenario R`).

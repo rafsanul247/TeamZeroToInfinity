@@ -30,6 +30,12 @@ interface CausalGraphProps {
     callee_service: string;
     is_critical_path: boolean;
   }>;
+  evidenceBundle?: {
+    changes: Array<Record<string, unknown>>;
+    logs: Array<Record<string, unknown>>;
+    spans: Array<Record<string, unknown>>;
+    metrics: Array<Record<string, unknown>>;
+  };
   onSelectEvidence: (ev: EvidenceLinkDto) => void;
   onExplainNode: (nodeId: string) => void;
 }
@@ -69,11 +75,16 @@ function roleStyles(role: NodeRole) {
     default:
       return {
         border: '1.5px dashed #a855f7',
-        background: 'rgba(168, 85, 247, 0.10)',
+        background: 'rgba(168, 85, 247, 0.12)',
         badge: 'UNKNOWN',
         badgeClass: 'bg-purple-500/20 text-purple-300',
       };
   }
+}
+
+function compactLabel(value: string, maxLength = 26): string {
+  const text = value.replace(/\s+/g, ' ').trim();
+  return text.length > maxLength ? `${text.slice(0, maxLength - 3)}...` : text;
 }
 
 export function CausalGraph({
@@ -81,117 +92,143 @@ export function CausalGraph({
   attribution,
   services,
   dependencies,
+  evidenceBundle,
   onSelectEvidence,
   onExplainNode,
 }: CausalGraphProps) {
   const { layoutNodes, layoutEdges } = useMemo(() => {
     const g = new dagre.graphlib.Graph();
     g.setDefaultEdgeLabel(() => ({}));
-    g.setGraph({ rankdir: 'LR', nodesep: 50, ranksep: 90 });
+    g.setGraph({ rankdir: 'LR', nodesep: 48, ranksep: 88 });
 
-    const edgeSet = new Set(
-      services.filter((s) => s.onEdgePath ?? s.on_edge_path ?? false).map((s) => s.id)
+    const edgeServices = new Set(
+      services.filter((service) => service.onEdgePath ?? service.on_edge_path ?? false).map((service) => service.id)
     );
-    if (edgeSet.size === 0) {
-      ['gateway-edge', 'payments-api', 'ledger-service', 'kyc-service', 'fx-rates-service'].forEach((id) =>
-        edgeSet.add(id)
-      );
+    const serviceIds = new Set([
+      incident.service_id,
+      ...services.map((service) => service.id),
+      ...dependencies.flatMap((dependency) => [dependency.caller_service, dependency.callee_service]),
+    ]);
+    const attrKind = attribution?.object_kind?.trim() ?? '';
+    const attrName = attribution?.object_name?.trim() ?? '';
+    const hasEvidence = Object.values(evidenceBundle ?? {}).some((entries) => entries.length > 0);
+    const declined = Boolean(attribution?.declined_insufficient);
+    const burn = Number(incident.burn_rate_short ?? 0);
+    const errorRate = Number(incident.user_visible_err_rate ?? 0);
+    const mechanism = attribution?.failure_mechanism?.trim();
+    const shortMechanism = mechanism ? compactLabel(mechanism) : undefined;
+
+    const rawNodes: Array<{ id: string; label: string; role: NodeRole; chip?: string }> = [...serviceIds].map((id) => {
+      const isIncidentService = id === incident.service_id;
+      const matchesAttribution = Boolean(attrName && id.toLowerCase() === attrName.toLowerCase());
+      const role: NodeRole = declined
+        ? isIncidentService
+          ? 'unknown'
+          : edgeServices.has(id)
+            ? 'exonerated'
+            : 'off_path'
+        : matchesAttribution
+          ? 'root_cause'
+          : isIncidentService && (errorRate > 0 || burn > 0)
+            ? 'victim'
+            : edgeServices.has(id)
+              ? 'exonerated'
+              : 'off_path';
+      const chip = isIncidentService
+        ? declined
+          ? 'Insufficient evidence'
+          : `${(errorRate * 100).toFixed(2)}% user errors · ${burn}x burn`
+        : undefined;
+      return { id, label: id, role, ...(chip ? { chip } : {}) };
+    });
+
+    const causeNodeId = !declined && attrKind && attrName ? `cause:${attrKind}:${attrName}` : undefined;
+    const unknownNodeId = declined || !hasEvidence ? `unknown:${incident.id}` : undefined;
+    const causeParentService = causeNodeId
+      ? [...serviceIds].find((id) => attrName.toLowerCase().includes(id.toLowerCase())) ?? incident.service_id
+      : undefined;
+    const extraNodes: Array<{ id: string; label: string; parent: string; role: NodeRole; chip?: string; edgeLabel: string }> = [];
+    if (causeNodeId) {
+      extraNodes.push({
+        id: causeNodeId,
+        label: `${attrKind}/${attrName}`,
+        parent: causeParentService ?? incident.service_id,
+        role: 'root_cause',
+        ...(attribution?.previous_value && attribution.current_value
+          ? { chip: `${attribution.previous_value} → ${attribution.current_value}` }
+          : {}),
+        edgeLabel: shortMechanism || 'attributed cause',
+      });
+    } else if (unknownNodeId) {
+      const evidenceCount = Object.values(evidenceBundle ?? {}).reduce((count, entries) => count + entries.length, 0);
+      extraNodes.push({
+        id: unknownNodeId,
+        label: declined ? 'Attribution unresolved' : 'Evidence unavailable',
+        parent: incident.service_id,
+        role: 'unknown',
+        chip: `${evidenceCount} evidence records`,
+        edgeLabel: 'unknown',
+      });
     }
 
-    const serviceIds =
-      services.length > 0
-        ? services.map((s) => s.id)
-        : [
-            'gateway-edge',
-            'payments-api',
-            'ledger-service',
-            'kyc-service',
-            'fx-rates-service',
-            'settlement-service',
-            'notification-service',
-            'fx-rates-cache',
-          ];
-
-    const attrTarget = attribution?.object_name ?? '';
-    const declined = Boolean(attribution?.declined_insufficient);
-
-    const rawNodes: Array<{ id: string; label: string; role: NodeRole; diffChip?: string; isConfig?: boolean }> =
-      serviceIds.map((id) => {
-        const onEdge = edgeSet.has(id);
-        let role: NodeRole = onEdge ? 'exonerated' : 'off_path';
-        if (id === incident.service_id) {
-          role = declined ? 'unknown' : 'victim';
-        } else if (!declined && attrTarget && id.includes(attrTarget.replace('-canary', ''))) {
-          role = 'root_cause';
-        }
-        return { id, label: id, role };
-      });
-
-    const cfgNodeId =
-      !declined && attribution?.object_kind && attribution?.object_name
-        ? `cfg:${attribution.object_kind}/${attribution.object_name}`
-        : null;
-
-    if (cfgNodeId && attribution) {
-      rawNodes.push({
-        id: cfgNodeId,
-        label: `${attribution.object_kind}/${attribution.object_name}`,
-        role: 'root_cause',
-        isConfig: true,
-        ...(attribution.previous_value && attribution.current_value
-          ? { diffChip: `${attribution.previous_value} → ${attribution.current_value}` }
-          : {}),
-      });
+    for (const extra of extraNodes) {
+      rawNodes.push({ id: extra.id, label: extra.label, role: extra.role, ...(extra.chip ? { chip: extra.chip } : {}) });
     }
 
     for (const n of rawNodes) {
-      g.setNode(n.id, { width: 220, height: n.diffChip ? 86 : 68 });
+      g.setNode(n.id, { width: 190, height: n.chip ? 84 : 66 });
     }
 
-    const depEdges =
-      dependencies.length > 0
-        ? dependencies
-        : [
-            { caller_service: 'gateway-edge', callee_service: 'payments-api', is_critical_path: true },
-            { caller_service: 'payments-api', callee_service: 'ledger-service', is_critical_path: true },
-            { caller_service: 'payments-api', callee_service: 'kyc-service', is_critical_path: true },
-            { caller_service: 'payments-api', callee_service: 'fx-rates-service', is_critical_path: true },
-            { caller_service: 'payments-api', callee_service: 'notification-service', is_critical_path: false },
-            { caller_service: 'settlement-service', callee_service: 'fx-rates-cache', is_critical_path: false },
-            { caller_service: 'settlement-service', callee_service: 'ledger-service', is_critical_path: false },
-          ];
-
-    const builtEdges: Edge[] = depEdges.map((d, idx) => {
+    const builtEdges: Edge[] = dependencies.map((d, idx) => {
       g.setEdge(d.caller_service, d.callee_service);
-      const isOff = !edgeSet.has(d.caller_service) || !edgeSet.has(d.callee_service);
+      const isOff = !edgeServices.has(d.caller_service) || !edgeServices.has(d.callee_service);
+      const isAffectedLink =
+        !declined &&
+        d.is_critical_path &&
+        (causeParentService
+          ? (d.caller_service === incident.service_id && d.callee_service === causeParentService) ||
+            (d.callee_service === incident.service_id && d.caller_service === causeParentService)
+          : d.caller_service === incident.service_id || d.callee_service === incident.service_id);
+
       return {
         id: `e-${d.caller_service}-${d.callee_service}-${idx}`,
         source: d.caller_service,
         target: d.callee_service,
-        animated: !isOff && d.caller_service === 'gateway-edge',
+        animated: isAffectedLink,
+        ...(isAffectedLink
+          ? {
+              label: shortMechanism || (burn > 0 ? `${burn}x burn` : `${(errorRate * 100).toFixed(2)}% errors`),
+              labelStyle: { fill: '#fca5a5', fontSize: 11, fontWeight: 600 },
+            }
+          : {}),
         style: {
-          stroke: isOff ? '#475569' : '#38bdf8',
+          stroke: isAffectedLink ? '#f59e0b' : isOff ? '#475569' : '#38bdf8',
           strokeDasharray: isOff ? '5 4' : undefined,
-          strokeWidth: isOff ? 1.5 : 2.2,
+          strokeWidth: isAffectedLink ? 2.6 : isOff ? 1.4 : 2,
         },
-        markerEnd: { type: MarkerType.ArrowClosed, color: isOff ? '#475569' : '#38bdf8' },
+        markerEnd: { type: MarkerType.ArrowClosed, color: isAffectedLink ? '#f59e0b' : isOff ? '#475569' : '#38bdf8' },
       };
     });
 
-    if (cfgNodeId && attribution) {
-      const targetSvc =
-        rawNodes.find((n) => !n.isConfig && attribution.object_name?.includes(n.id))?.id ?? 'ledger-service';
-      if (rawNodes.some((n) => n.id === targetSvc)) {
-        g.setEdge(targetSvc, cfgNodeId);
-        builtEdges.push({
-          id: `e-${targetSvc}-cfg`,
-          source: targetSvc,
-          target: cfgNodeId,
-          animated: true,
-          style: { stroke: '#ef4444', strokeWidth: 2.2 },
-          markerEnd: { type: MarkerType.ArrowClosed, color: '#ef4444' },
-        });
-      }
+    for (const extra of extraNodes) {
+      g.setEdge(extra.parent, extra.id);
+      builtEdges.push({
+        id: `e-${extra.parent}-${extra.id}`,
+        source: extra.parent,
+        target: extra.id,
+        animated: extra.role === 'root_cause',
+        label: extra.edgeLabel,
+        labelStyle: { fill: extra.role === 'root_cause' ? '#fca5a5' : '#94a3b8', fontSize: 11 },
+        style: {
+          stroke: extra.role === 'root_cause' ? '#ef4444' : '#a855f7',
+          strokeDasharray: extra.role === 'unknown' ? '5 4' : undefined,
+          strokeWidth: 2.2,
+        },
+        markerEnd: {
+          type: MarkerType.ArrowClosed,
+          color: extra.role === 'root_cause' ? '#ef4444' : '#a855f7',
+        },
+      });
     }
 
     dagre.layout(g);
@@ -212,11 +249,11 @@ export function CausalGraph({
 
       return {
         id: n.id,
-        position: { x: (pos?.x ?? 0) - 110, y: (pos?.y ?? 0) - 36 },
+        position: { x: (pos?.x ?? 0) - 95, y: (pos?.y ?? 0) - 38 },
         sourcePosition: Position.Right,
         targetPosition: Position.Left,
         style: {
-          width: 220,
+          width: 190,
           border: st.border,
           background: st.background,
           borderRadius: 12,
@@ -238,14 +275,15 @@ export function CausalGraph({
                     onExplainNode(n.label);
                   }}
                   className="inline-flex items-center gap-1 text-xs font-mono px-2 py-0.5 rounded border border-purple-500/40 bg-purple-500/15 text-purple-300 hover:bg-purple-500/25"
+                  title="Explain using this incident's available evidence"
                 >
-                  <Sparkles className="h-3 w-3" /> ai
+                  <Sparkles className="h-3 w-3" /> explain
                 </button>
               </div>
               <div className="text-xs font-mono font-semibold truncate">{n.label}</div>
-              {n.diffChip && (
-                <div className="text-xs font-mono text-rose-300 bg-rose-500/15 px-2 py-0.5 rounded truncate">
-                  {n.diffChip}
+              {n.chip && (
+                <div className="text-xs font-mono px-2 py-0.5 rounded truncate bg-black/20">
+                  {n.chip}
                 </div>
               )}
             </div>
@@ -255,14 +293,15 @@ export function CausalGraph({
     });
 
     return { layoutNodes: nodes, layoutEdges: builtEdges };
-  }, [incident.service_id, attribution, services, dependencies, onExplainNode]);
+  }, [incident, attribution, services, dependencies, evidenceBundle, onExplainNode]);
 
   const evidenceLinks = attribution?.evidence_links ?? [];
 
   return (
     <div className="space-y-3">
-      <div className="h-[340px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-0)] overflow-hidden">
+      <div className="h-[350px] w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-0)]/80 backdrop-blur-sm overflow-hidden">
         <ReactFlow
+          key={incident.id}
           nodes={layoutNodes}
           edges={layoutEdges}
           fitView
@@ -274,6 +313,9 @@ export function CausalGraph({
           <Controls showInteractive={false} />
         </ReactFlow>
       </div>
+      {dependencies.length === 0 && (
+        <p className="text-xs text-[var(--text-muted)]">Dependency data is unavailable; only this incident&apos;s service and evidence are shown.</p>
+      )}
 
       {evidenceLinks.length > 0 && (
         <div className="flex flex-wrap items-center gap-2 text-xs">

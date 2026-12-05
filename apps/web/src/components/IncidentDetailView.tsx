@@ -230,6 +230,9 @@ export function IncidentDetailView({
     : [];
 
   const latestVer = detail.verifications[0];
+  const latestPullRequest = detail.actions
+    .map((action) => action.after_state?.['pullRequest'])
+    .find((value): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value));
   const idempotencyKey = `remediate-${inc.id}-${plan?.id ?? 'default'}`;
   const isAiUnavailable = inc.processing_state === 'AI_UNAVAILABLE';
   const userErrPct = `${(Number(inc.user_visible_err_rate ?? 0) * 100).toFixed(2)}%`;
@@ -265,12 +268,20 @@ export function IncidentDetailView({
   }
 
   function handleSelectEvidence(ev: EvidenceLinkDto) {
+    if (!detail) return;
+    const records = Object.values(detail.evidenceBundle).flat();
+    const selectedRecord = records.find((record) =>
+      [record['id'], record['externalId'], record['external_id'], record['metricName']]
+        .some((value) => typeof value === 'string' && value === ev.id)
+    );
     setDrawer({
       title: `${ev.kind.toUpperCase()} · ${ev.id}`,
       subtitle: ev.label,
-      body: 'Telemetry evidence from PostgreSQL.',
+      body: selectedRecord
+        ? 'Selected telemetry record.'
+        : 'No matching record was included in this incident response.',
       query: ev.query,
-      jsonPayload: detail?.evidenceBundle,
+      ...(selectedRecord ? { jsonPayload: selectedRecord } : {}),
     });
   }
 
@@ -435,6 +446,12 @@ export function IncidentDetailView({
           </div>
         </div>
 
+        {inc.autonomy === 'L3' && (
+          <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+            L3 is limited to the configured simulator here; no live Kubernetes or Git provider access is connected.
+          </div>
+        )}
+
         {/* 4 Key Scannable Stat Tiles */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-3">
@@ -550,6 +567,7 @@ export function IncidentDetailView({
           attribution={attr}
           services={servicesData?.services ?? []}
           dependencies={servicesData?.dependencies ?? []}
+          evidenceBundle={detail.evidenceBundle}
           onSelectEvidence={handleSelectEvidence}
           onExplainNode={(nodeId) => void handleExplain('graph_node', nodeId)}
         />
@@ -792,7 +810,7 @@ export function IncidentDetailView({
               }
               className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-amber-300 disabled:opacity-40"
             >
-              Test Auto-Agent
+              Test sandbox action
             </button>
             <button
               type="button"
@@ -813,7 +831,7 @@ export function IncidentDetailView({
               }
               className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-1.5 text-cyan-300 disabled:opacity-40"
             >
-              <RefreshCw className="h-3.5 w-3.5" /> Replay Key
+              <RefreshCw className="h-3.5 w-3.5" /> Replay sandbox key
             </button>
           </div>
         )}
@@ -865,6 +883,18 @@ export function IncidentDetailView({
             ))}
           </div>
         )}
+
+        {latestPullRequest && (
+          <div className="rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-3 py-2 text-xs">
+            <div className="font-semibold text-cyan-300">
+              Local PR {String(latestPullRequest['id'] ?? '—')} · {String(latestPullRequest['controllerStatus'] ?? 'PENDING')}
+            </div>
+            <div className="mt-1 font-mono text-[var(--text-muted)]">
+              {String(latestPullRequest['filePath'] ?? '')} · {String(latestPullRequest['commitSha'] ?? '').slice(0, 8)}
+            </div>
+            <div className="mt-1 text-[var(--text-muted)]">Database record and local branch only; no GitHub request or live deploy.</div>
+          </div>
+        )}
       </section>
 
       {/* 6. Verify & Close + 7. Lifecycle */}
@@ -878,6 +908,12 @@ export function IncidentDetailView({
               </span>
             )}
           </div>
+
+          {inc.autonomy === 'L3' && !latestVer && (
+            <p className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+              Simulator actions do not check live telemetry. Verify with current service measurements before closing.
+            </p>
+          )}
 
           <div className="grid grid-cols-2 gap-3 text-xs">
             <div
@@ -966,13 +1002,33 @@ export function IncidentDetailView({
             <button
               type="button"
               onClick={async () => {
-                const res = await api.generatePir(inc.id);
-                setDrawer({ title: `PIR · ${inc.id}`, body: res.markdown });
+                try {
+                  const res = await api.generatePir(inc.id);
+                  setDrawer({ title: `PIR · ${inc.id}`, body: res.markdown });
+                } catch (err) {
+                  onBanner(err instanceof Error ? err.message : 'PIR generation failed', true);
+                }
               }}
               className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-3 py-1.5"
             >
               <FileText className="h-3.5 w-3.5" /> PIR
             </button>
+            {inc.status === 'RESOLVED' && (
+              <button
+                type="button"
+                disabled={readOnlyDegraded}
+                onClick={() =>
+                  void runMut(
+                    () => api.reopenIncident(inc.id, { reason: 'Recurrence check', actor: role }),
+                    `Reopened ${inc.id}`,
+                    'ATTRIBUTING'
+                  )
+                }
+                className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-amber-300 font-semibold disabled:opacity-40"
+              >
+                Reopen
+              </button>
+            )}
           </div>
         </section>
 

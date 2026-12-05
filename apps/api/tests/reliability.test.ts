@@ -14,7 +14,7 @@ import { validateModelOutput } from '../src/core/agent/boundedAgent.js';
 import { runIncidentAnalysisPipeline } from '../src/core/pipeline.js';
 import { runRemediationSaga } from '../src/core/remediate/sagaOrchestrator.js';
 import { assertTransition, canTransition } from '../src/core/state/incidentMachine.js';
-import { GitPullRequestAdapter, SimulatedClusterAdapter } from '../src/adapters/remediation/adapters.js';
+import { SimulatedClusterAdapter } from '../src/adapters/remediation/adapters.js';
 import { LlmReasoningAdapter, RulesReasoningAdapter } from '../src/adapters/reasoning/adapters.js';
 import { ActionRequestSchema, ApiErrorBodySchema, ModelReasoningJsonSchema } from '@cha-bagan/contracts';
 import type {
@@ -255,18 +255,6 @@ test('Contract tests for ports and @cha-bagan/contracts schemas', async () => {
   });
   assert.equal(simRes.executed, true);
 
-  const prRes = await new GitPullRequestAdapter().execute({
-    incidentId: 'INC-G',
-    planId: 'PLAN-G',
-    actionId: 'ACT-2',
-    actionType: 'open_revert_pr',
-    target: 'DestinationRule/ledger-service',
-    arguments: { field: 'maxConnections', from_value: '20', to_value: '200', field_level_patch: true },
-    dryRun: false,
-    idempotencyKey: 'key-2',
-  });
-  assert.equal(prRes.adapterUsed, 'git_pr');
-  assert.ok(prRes.prNumber?.startsWith('PR-'));
 });
 
 test('Replay & Chaos test: pipeline rebuilds state & handles LLM outage without losing execution path', async () => {

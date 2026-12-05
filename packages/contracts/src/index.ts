@@ -587,6 +587,23 @@ export const ActionRequestSchema = z.object({
 });
 export type ActionRequest = z.infer<typeof ActionRequestSchema>;
 
+export const GitOpsPullRequestRecordSchema = z.object({
+  id: z.string(),
+  repository: z.string(),
+  filePath: z.string(),
+  baseBranch: z.string(),
+  branchName: z.string(),
+  commitSha: z.string(),
+  objectKind: z.string(),
+  objectName: z.string(),
+  fieldPath: z.string(),
+  beforeValue: z.string(),
+  afterValue: z.string(),
+  controllerOwner: z.string(),
+  controllerStatus: z.enum(['SIMULATED_SYNCED', 'NEEDS_REVIEW']),
+});
+export type GitOpsPullRequestRecord = z.infer<typeof GitOpsPullRequestRecordSchema>;
+
 export const ActionResponseSchema = z.object({
   ok: z.boolean(),
   incidentId: z.string(),
@@ -595,6 +612,7 @@ export const ActionResponseSchema = z.object({
   status: z.string(),
   nextIncidentStatus: IncidentStatusSchema,
   sagaSteps: z.array(z.record(z.unknown())),
+  pullRequest: GitOpsPullRequestRecordSchema.optional(),
   note: z.string(),
   servedByInstance: z.string(),
   replayed: z.boolean().optional(),

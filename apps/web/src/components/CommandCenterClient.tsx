@@ -1,12 +1,18 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import dynamic from 'next/dynamic';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, API_INSTANCE_URLS, ApiClientError, getActiveApiBase, getLastServedBy } from '@/lib/api';
 import { useAppUi } from '@/components/Providers';
 import { IncidentDetailView } from '@/components/IncidentDetailView';
 import { SloLabPanel } from '@/components/SloLabPanel';
 import { MetaAndCalibrationPanel } from '@/components/MetaAndCalibrationPanel';
+
+const AmbientThreeBg = dynamic(
+  () => import('@/components/AmbientThreeBg').then((m) => m.AmbientThreeBg),
+  { ssr: false }
+);
 import { AutonomyLevel, IncidentStatus } from '@cha-bagan/contracts';
 import {
   Activity,
@@ -185,16 +191,24 @@ export function CommandCenterClient() {
   }
 
   async function toggleKillSwitch() {
-    const next = !(agentCtrlQuery.data?.kill_switch ?? false);
-    await api.updateAgentControl({ kill_switch: next, actor: role });
-    showBanner(next ? 'KILL SWITCH ON (L0)' : 'Kill switch off', next);
-    await refreshAll();
+    try {
+      const next = !(agentCtrlQuery.data?.kill_switch ?? false);
+      await api.updateAgentControl({ kill_switch: next, actor: role });
+      showBanner(next ? 'KILL SWITCH ON (L0)' : 'Kill switch off', next);
+      await refreshAll();
+    } catch (err) {
+      showBanner(err instanceof Error ? err.message : 'Kill switch update failed', true);
+    }
   }
 
   async function setGlobalAutonomy(lvl: AutonomyLevel) {
-    await api.updateAgentControl({ default_autonomy: lvl, actor: role });
-    showBanner(`Autonomy: ${lvl}`);
-    await refreshAll();
+    try {
+      await api.updateAgentControl({ default_autonomy: lvl, actor: role });
+      showBanner(`Autonomy: ${lvl}`);
+      await refreshAll();
+    } catch (err) {
+      showBanner(err instanceof Error ? err.message : 'Autonomy update failed', true);
+    }
   }
 
   const adapters = adaptersQuery.data?.adapters ?? { telemetry: 'fixture', reasoning: 'rules', remediation: 'simulated' };
@@ -208,7 +222,8 @@ export function CommandCenterClient() {
   const objective = Number(sloQuery.data?.active?.objective ?? 0.999);
 
   return (
-    <div className="min-h-screen p-4 lg:p-6 space-y-5 max-w-[1540px] mx-auto">
+    <div className="relative isolate min-h-screen p-4 lg:p-6 space-y-5 max-w-[1540px] mx-auto">
+      <AmbientThreeBg />
       {/* Clean Single-Focus Header */}
       <header className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-1)] p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -258,6 +273,7 @@ export function CommandCenterClient() {
                 value={adapters.reasoning}
                 onChange={(e) => void swapAdapter({ reasoning: e.target.value as 'rules' | 'llm' | 'fault' })}
                 className="bg-transparent outline-none cursor-pointer font-semibold"
+                title="Reasoning and evidence explanations only; this setting does not grant infrastructure access."
               >
                 <option value="llm">{modelName}</option>
                 <option value="rules">Rules</option>
@@ -282,6 +298,7 @@ export function CommandCenterClient() {
               value={agentCtrlQuery.data?.default_autonomy ?? 'L1'}
               onChange={(e) => void setGlobalAutonomy(e.target.value as AutonomyLevel)}
               className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2.5 py-2 font-mono"
+              title="L3 is restricted to the configured local simulator; it has no live cluster or Git provider access."
             >
               <option value="L0">L0</option>
               <option value="L1">L1</option>
@@ -491,7 +508,7 @@ export function CommandCenterClient() {
                       : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)]'
                   }`}
                 >
-                  {mode}
+                  {mode === 'git_pr' ? 'Local GitOps PR' : 'Cluster simulation'}
                 </button>
               ))}
             </div>
@@ -520,19 +537,19 @@ export function CommandCenterClient() {
             <div className="space-y-3 text-xs">
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-3.5 space-y-1">
                 <div className="font-semibold text-emerald-400">1. Pick Scenario (Left Rail)</div>
-                <p className="text-[var(--text-muted)]">Each item is an incident (A–R). Click Scenarios to replay any case live.</p>
+                <p className="text-[var(--text-muted)]">Replay a fixture to create an incident.</p>
               </div>
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-3.5 space-y-1">
                 <div className="font-semibold text-cyan-400">2. Follow the 8-Stage Pipeline</div>
-                <p className="text-[var(--text-muted)]">Collect → Observe → Correlate → Attribute → Decide → Remediate → Verify → Learn.</p>
+                <p className="text-[var(--text-muted)]">Follow the incident through its 8 pipeline stages.</p>
               </div>
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-3.5 space-y-1">
                 <div className="font-semibold text-purple-400">3. Bounded AI (Not a Chatbot)</div>
-                <p className="text-[var(--text-muted)]">Gemini 3.8 Flash explains evidence, but code guardrails block invented IDs or unsafe actions.</p>
+                <p className="text-[var(--text-muted)]">AI explains available evidence; it does not have infrastructure access.</p>
               </div>
               <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-3.5 space-y-1">
                 <div className="font-semibold text-amber-400">4. One Green Button</div>
-                <p className="text-[var(--text-muted)]">Use the green button at the top-right of the incident card to Approve, Execute, Verify, or Close.</p>
+                <p className="text-[var(--text-muted)]">L3 runs only against the local simulator. Human approval and closure remain explicit.</p>
               </div>
             </div>
           </aside>

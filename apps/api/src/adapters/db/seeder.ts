@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { detectPromptInjection } from '../../core/correlate/correlator.js';
 import { runIncidentAnalysisPipeline } from '../../core/pipeline.js';
 import { AutonomyLevel, ChangeSource } from '../../core/types.js';
+import { executeBoundedL3IfEligible } from './autonomousRunner.js';
 import {
   PostgresAuditStore,
   PostgresIncidentCommand,
@@ -685,6 +686,8 @@ export async function createIncidentFromRun(
         ? 'Blocked by self-healing controller conflict; escalated to human.'
         : 'Halted by bounded agent guardrail/budget; escalated to human.',
     });
+  } else if ((agentCtrl.default_autonomy ?? 'L1') === 'L3' && !agentCtrl.kill_switch) {
+    await executeBoundedL3IfEligible(incidentId);
   }
 
   return incidentId;
